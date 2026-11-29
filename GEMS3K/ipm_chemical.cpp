@@ -27,6 +27,7 @@
 //-------------------------------------------------------------------
 //
 
+#include <cmath>
 #include "m_const_base.h"
 #include "ms_multi.h"
 #include "v_detail.h"
@@ -60,11 +61,12 @@ void TMultiBase::XmaxSAT_IPM2() {
         std::min(pm.lowPosNum, pm.DcMinM)) // may need qd_real in subtraction!
       continue;                            // No surface species
 
+    double XFTS_site[NSURFSITES][MNST] = {};
     for (iss = 0; iss < NSURFSITES; iss++) {
       iSite[iss] = -1;
       isi[iss] = -1;
     }
-    // Extraction of surface type indices
+    // Extraction of surface type indices and per-site species mole totals
     for (j = jb; j < je; j++) {
       ja = j - (pm.Ls - pm.Lads);
       if (pm.SATT[ja] != SAT_SOLV) {
@@ -72,10 +74,37 @@ void TMultiBase::XmaxSAT_IPM2() {
             pm.DCC[j] == DC_SUR_CARRIER)
           continue;
         ist = pm.SATX[ja][XL_ST];
+        if (ist >= 0 && ist < MNST && pm.X[j] > 0.0) {
+          bool has_xsmd = false;
+          if (pm.XSMD) {
+            for (iss = 0; iss < NSURFSITES; iss++) {
+              if (pm.XSMD[ja][iss] > 0) {
+                has_xsmd = true;
+                XFTS_site[iss][ist] += pm.X[j];
+              }
+            }
+          }
+          if (!has_xsmd) {
+            long int si_j = (pm.SATX[ja][XL_SI] >= 0 &&
+                             pm.SATX[ja][XL_SI] < NSURFSITES)
+                                ? pm.SATX[ja][XL_SI]
+                                : 0;
+            XFTS_site[si_j][ist] += pm.X[j];
+          }
+        }
         continue;
       }
       ist = pm.SATX[ja][XL_ST];
-      iSite[ist] = j; // To be checked !!!
+      if (ist >= 0 && ist < MNST) {
+        iSite[ist] = j; // To be checked !!!
+        if (pm.X[j] > 0.0) {
+          long int si_j = (pm.SATX[ja][XL_SI] >= 0 &&
+                           pm.SATX[ja][XL_SI] < NSURFSITES)
+                              ? pm.SATX[ja][XL_SI]
+                              : 0;
+          XFTS_site[si_j][ist] += pm.X[j];
+        }
+      }
     }
 
     for (j = jb; j < je; j++) { // Loop over DCs
@@ -115,17 +144,23 @@ void TMultiBase::XmaxSAT_IPM2() {
         }
         xj = pm.X[j]; // Current moles of this surf.species
         for (int is = 0; is < NSURFSITES; is++) {
-          XSk[is] = pm.XFTS[is][ist];
+          XSk[is] = XFTS_site[is][ist];
           sj[is] =
               xj * pm.XSMD[ja][is]; // moles of sites under this surface species
         }
         f_area_st =
             pm.MASDT[ka][ist][MSDT_FSUTSA]; // SSA fraction for surf type
+        if (f_area_st < 1e-6 || !std::isfinite(f_area_st) ||
+            pm.Aalp[k] <= 0.0 || XVk <= 0.0 || Mm <= 0.0)
+          continue;
         // Tot.moles of sorbates on site types on surf.type
         dentt = denticity_total(ja); // total denticity of this surf species
         dentsn = denticity_num_site_types(ja); // Number of site types to bind
         //            a=1.0;  Frumkin factor - reserved for extension to FFG
         //            isotherm
+        GamC = pm.MASDJ[ja][PI_DEN]; // GammaC in 1/nm2
+        if (!std::isfinite(GamC) || GamC <= 1e-15)
+          continue;
         switch (pm.SATT[ja]) { // SACT isotherm type
         case SACT_LAN_COMP:
         case SACT_FFG_COMP:
@@ -139,7 +174,6 @@ void TMultiBase::XmaxSAT_IPM2() {
           }
           // case SAT_COMP: // Competitive surface species on a surface site
           GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
-          GamC = pm.MASDJ[ja][PI_DEN]; // GammaC in 1/nm2
           if (iSite[ist] < 0)
             xjn = 0.0;
           else
@@ -181,14 +215,12 @@ void TMultiBase::XmaxSAT_IPM2() {
         case SACT_BET_NCOMP:
           // case SAT_NCOMP: // Non-competitive surface species
           GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
-          GamC = pm.MASDJ[ja][PI_DEN]; // GammaC in 1/nm2
           // SCM Modernization: Expected max moles of surf species
           xj0 = GamC / 1e6 * XVk * Mm * f_area_st * pm.Aalp[k] * 1.66054;
           pm.DUL[j] = xj0 - rIEPS;
           break;
         case SAT_SOLV: // Neutral surface site (e.g. >O0.5H@ group)
           GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
-          GamC = pm.MASDJ[ja][PI_DEN]; // GammaC in 1/nm2
           XS0 = GamC / 1e6 * XVk * Mm * f_area_st * pm.Aalp[k] * 1.66054;
           pm.DUL[j] = XS0 - rIEPS;
           if (pm.DUL[j] <= rIEPS)
@@ -1888,7 +1920,18 @@ long int TMultiBase::PhaseSelect(long int &kfr, long int &kur,
   kf = -1;
   ku = -1;         // Index for phase diagnostics
   F1 = pa_p->DF;   // Fixed 29.10.2007  DK
-  F2 = -pa_p->DFM; // Meaning of DFM changed 02.11.2007
+  const double eff_DFM = std::max(pa_p->DFM, 1e-4);
+  F2 = -eff_DFM; // Guard pre-2007 tiny DFM values from noise elimination
+
+  auto can_exclude_phase = [&](long int kk) -> bool {
+    if (pm.PHC[kk] == PH_SORPTION || pm.PHC[kk] == PH_POLYEL ||
+        pm.PHC[kk] == PH_ADSSBEIL || pm.PHC[kk] == PH_ADSORPT ||
+        pm.PHC[kk] == PH_IONEX)
+      return false;
+    if (pm.PHC[kk] == PH_AQUEL && pm.YFA[kk] >= pm.XwMinM && F0[kk] > -1e-2)
+      return false;
+    return true;
+  };
 
   for (k = 0; k < pm.FI; k++) {
     if (F0[k] > F1 && pm.YF[k] < pm.DSM) //  pa->p.DS )
@@ -1896,7 +1939,8 @@ long int TMultiBase::PhaseSelect(long int &kfr, long int &kur,
       F1 = F0[k];
       kf = k;
     }
-    if (F0[k] < F2 && pm.YF[k] >= pm.DSM) // pa->p.DS )  // Fixed 2.11.2007
+    if (can_exclude_phase(k) && F0[k] < F2 &&
+        pm.YF[k] >= pm.DSM) // pa->p.DS )  // Fixed 2.11.2007
     { // unstable phase in mass balance - to be excluded
       F2 = F0[k];
       ku = k;
@@ -1909,7 +1953,7 @@ long int TMultiBase::PhaseSelect(long int &kfr, long int &kur,
     return 1L;
   }
 
-  if ((F2 < -pa_p->DFM) && (ku >= 0)) {
+  if ((F2 < -eff_DFM) && (ku >= 0)) {
     if (pm.K2 > 4) // Three Selekt2() loops have already been done!
       return -1L;  // Persistent presence of unstable phase(s) - bad system!
 
@@ -1921,14 +1965,14 @@ long int TMultiBase::PhaseSelect(long int &kfr, long int &kur,
       DC_ZeroOff(jb, jb + pm.L1[ku], ku); // Zeroing the phase off
       pm.FI1--;
       // find a new phase to exclude, if any exists
-      F2 = -pa_p->DFM;
+      F2 = -eff_DFM;
       ku = -1;
       for (k = 0; k < pm.FI; k++)
-        if (F0[k] < F2 && pm.YF[k] >= pm.DSM) {
+        if (can_exclude_phase(k) && F0[k] < F2 && pm.YF[k] >= pm.DSM) {
           F2 = F0[k];
           ku = k;
         }
-    } while ((F2 <= -pa_p->DFM) && (ku >= 0));
+    } while ((F2 <= -eff_DFM) && (ku >= 0));
   } // if ku
 
   // Inserting problematic phases

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -499,6 +500,7 @@ struct TestMultiAccess : public TMultiBase {
   using TMultiBase::compute_flm;
   using TMultiBase::compute_tce;
   using TMultiBase::compute_tlm;
+  using TMultiBase::OptimizeStepSize;
 };
 
 void check_roundtrip_state(const TNode &actual, const TNode &expected,
@@ -1217,6 +1219,93 @@ void test_tce_spillover() {
             << " V, SC_TCE edge psi_D=" << node_tce.Get_psi_D(ka, 1) << " V)\n";
 }
 
+void test_zero_nfsp_and_optimize_step_guards() {
+  const std::filesystem::path lst_path =
+      std::filesystem::path(GEMS3K_GIBBSITE_DATA_DIR) / "Gibbsite-dat.lst";
+
+  // 1. Direct OptimizeStepSize non-finite and non-positive guards (no hang)
+  TestNode base_node;
+  check_cond(base_node.GEM_init(lst_path.string().c_str()) == 0,
+             "Gibbsite GEM_init for step guard test");
+  base_node.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc_base = base_node.GEM_run(false);
+  check_cond(rc_base == OK_GEM_AIA || rc_base == OK_GEM_SIA,
+             "Gibbsite baseline GEM_run converged");
+  const double base_ph = base_node.pCNode()->pH;
+
+  auto *m_ptr = static_cast<TestMultiAccess *>(base_node.multi_ptr());
+  check_cond(m_ptr != nullptr, "Gibbsite multi_ptr != nullptr");
+  check_near(m_ptr->OptimizeStepSize(std::numeric_limits<double>::quiet_NaN()),
+             0.0, 0.0, "OptimizeStepSize(NaN) returns 0.0");
+  check_near(m_ptr->OptimizeStepSize(std::numeric_limits<double>::infinity()),
+             0.0, 0.0, "OptimizeStepSize(+Inf) returns 0.0");
+  check_near(m_ptr->OptimizeStepSize(-1.0), 0.0, 0.0,
+             "OptimizeStepSize(-1.0) returns 0.0");
+  check_near(m_ptr->OptimizeStepSize(0.0), 0.0, 0.0,
+             "OptimizeStepSize(0.0) returns 0.0");
+
+  auto check_all_finite = [](const TestNode &n, const std::string &tag) {
+    const MULTI *m = n.multi_ptr()->GetPM();
+    for (long int j = 0; j < m->L; ++j) {
+      check_cond(std::isfinite(m->X[j]), tag + " finite X");
+      check_cond(std::isfinite(m->F0[j]), tag + " finite F0");
+      check_cond(std::isfinite(m->lnGam[j]), tag + " finite lnGam");
+    }
+    for (long int i = 0; i < m->N; ++i) {
+      check_cond(std::isfinite(m->U[i]), tag + " finite U");
+    }
+  };
+
+  // 2. Zero Nfsp site densities with SACT_LAN_COMP (MASDJ fallback)
+  TestNode node_zero_nfsp;
+  check_cond(node_zero_nfsp.GEM_init(lst_path.string().c_str()) == 0,
+             "Gibbsite GEM_init for zero Nfsp test");
+  MULTI *pm_zn = node_zero_nfsp.multi_ptr()->GetPM();
+  for (long int s = 0; s < NSURFSITES; ++s) {
+    pm_zn->Nfsp[0][s][FSIT_S_DENSITY] = 0.0;
+  }
+  node_zero_nfsp.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc_zn = node_zero_nfsp.GEM_run(false);
+  check_cond(rc_zn == OK_GEM_AIA || rc_zn == OK_GEM_SIA,
+             "Zero Nfsp with MASDJ fallback converges");
+  check_all_finite(node_zero_nfsp, "Zero Nfsp");
+  check_near(node_zero_nfsp.pCNode()->pH, base_ph, 1e-3,
+             "Zero Nfsp MASDJ fallback matches baseline pH");
+
+  // 3. Zero Nfsp AND zero MASDJ density (GamC == 0 everywhere): no freeze, no NaN
+  TestNode node_zero_both;
+  check_cond(node_zero_both.GEM_init(lst_path.string().c_str()) == 0,
+             "Gibbsite GEM_init for zero Nfsp+MASDJ test");
+  MULTI *pm_zb = node_zero_both.multi_ptr()->GetPM();
+  for (long int s = 0; s < NSURFSITES; ++s) {
+    pm_zb->Nfsp[0][s][FSIT_S_DENSITY] = 0.0;
+  }
+  for (long int ja = 0; ja < pm_zb->Lads; ++ja) {
+    pm_zb->MASDJ[ja][PI_DEN] = 0.0;
+  }
+  node_zero_both.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  (void)node_zero_both.GEM_run(false);
+  check_all_finite(node_zero_both, "Zero Nfsp+MASDJ");
+
+  // 4. Legacy pa_PC == 1 with tiny pa_DFM == 1e-9 must not eliminate aq_gen
+  TestNode node_legacy_pc;
+  check_cond(node_legacy_pc.GEM_init(lst_path.string().c_str()) == 0,
+             "Gibbsite GEM_init for legacy PC=1/DFM=1e-9 test");
+  auto *pa_leg = node_legacy_pc.multi_ptr()->base_param();
+  pa_leg->PC = 1;
+  pa_leg->DFM = 1e-9;
+  node_legacy_pc.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc_leg = node_legacy_pc.GEM_run(false);
+  check_cond(rc_leg == OK_GEM_AIA || rc_leg == OK_GEM_SIA,
+             "Legacy PC=1 with DFM=1e-9 converges without aq_gen elimination");
+  check_all_finite(node_legacy_pc, "Legacy PC=1/DFM=1e-9");
+  check_near(node_legacy_pc.pCNode()->pH, base_ph, 1e-3,
+             "Legacy PC=1/DFM=1e-9 matches baseline pH");
+
+  std::cout << "sorption_api_test passed zero-Nfsp / OptimizeStepSize NaN guard "
+            << "checks\n";
+}
+
 } // namespace
 
 int main() {
@@ -1225,6 +1314,7 @@ int main() {
     run_claysorp_test();
     test_distance_resolved_eil();
     test_tce_spillover();
+    test_zero_nfsp_and_optimize_step_guards();
   } catch (const std::exception &ex) {
     std::cerr << "sorption_api_test FAILED: " << ex.what() << '\n';
     return 1;

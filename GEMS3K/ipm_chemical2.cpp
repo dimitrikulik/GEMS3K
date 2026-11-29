@@ -28,6 +28,7 @@
 //
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include "m_const_base.h"
@@ -1435,16 +1436,18 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
     for (iss = 0; iss < NSURFSITES; iss++) {
       if ((long)pm.Nfsp[ka][iss][FSIT_S_SURTYPE] != ist)
         continue;
+      const bool site_has_density =
+          pm.Nfsp[ka][iss][FSIT_S_DENSITY] > 0.0 ||
+          (pm.MASDJ && pm.MASDJ[ja][PI_DEN] > 0.0);
       if (has_xsmd_binding) {
-        if (pm.XSMD[ja][iss] > 0 && pm.Nfsp[ka][iss][FSIT_S_DENSITY] > 0.0) {
+        if (pm.XSMD[ja][iss] > 0 && site_has_density) {
           // SCM Modernization: D[NSURFSITES][MNST]
           pm.D[iss][ist] += pm.X[j] * pm.XSMD[ja][iss]; // adding to site totals
           XFTS_site[iss][ist] +=
               pm.X[j]; // adding to species moles totals on site
         }
       } else {
-        if (iss == pm.SATX[ja][XL_SI] &&
-            pm.Nfsp[ka][iss][FSIT_S_DENSITY] > 0.0) {
+        if (iss == pm.SATX[ja][XL_SI] && site_has_density) {
           pm.D[iss][ist] += pm.X[j];
           XFTS_site[iss][ist] += pm.X[j];
         }
@@ -1532,18 +1535,62 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       }
       double f_area_st =
           pm.MASDT[ka][ist][MSDT_FSUTSA]; // area fraction of this surface type
-      if (f_area_st < 1e-6)
-        continue; // potentially severe error - null area fraction of surface
-                  // type
+      const double area_factor = XVk * Mm * f_area_st * pm.Aalp[k];
+      if (f_area_st < 1e-6 || !std::isfinite(area_factor) ||
+          area_factor <= 1e-30)
+        continue; // potentially severe error - null area fraction or surface area
       // double GamJ = xj / XVk / Mm / f_area_st * 1e6 / pm.Aalp[k] / 1.66054;
       //  this species surface density, 1/nm2
-      GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
+      GamJ = xj * 1e6 / area_factor / 1.66054;
       // pm.SCMC[ka][ist][SCMC_EILM_CODE];
       char ST_SACT_CODE =
           pm.SCMC[ka][ist]
                  [SCMC_SACT_CODE]; // Overall SACT model code for surface type
       char SS_SACT_CODE =
           pm.SATT[ja]; // Individual SACT model code for surface species
+
+      auto clear_sact_terms = [&](long int jj_dc, long int jj_ads) {
+        pm.lnGam[jj_dc] = 0.0;
+        pm.lnSACT[jj_dc] = 0.0;
+        pm.lnGammF[jj_dc] = 0.0;
+        pm.lnSAC[jj_ads][0] = 0.0;
+        pm.lnSAC[jj_ads][1] = 0.0;
+        pm.lnSAC[jj_ads][2] = 0.0;
+        sact_gain = 0.0;
+      };
+      auto resolve_site_index = [&](long int jj_ads) {
+        long int idx = (pm.SATX[jj_ads][XL_SI] >= 0 &&
+                        pm.SATX[jj_ads][XL_SI] < NSURFSITES)
+                           ? pm.SATX[jj_ads][XL_SI]
+                           : 0;
+        if (pm.XSMD) {
+          for (int s_idx = 0; s_idx < NSURFSITES; s_idx++) {
+            if (pm.XSMD[jj_ads][s_idx] > 0) {
+              idx = s_idx;
+              break;
+            }
+          }
+        }
+        return idx;
+      };
+      auto resolve_gam_c = [&](double primary, double fallback,
+                               const char *isotherm_name) -> double {
+        if (std::isfinite(primary) && primary > 1e-15)
+          return primary;
+        if (std::isfinite(fallback) && fallback > 1e-15) {
+          ipm_logger->warn(
+              "{}: missing/zero primary site density GamC={}; using fallback "
+              "density={} (IT={} ka={} ist={} j={})",
+              isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+          return fallback;
+        }
+        ipm_logger->warn(
+            "{}: zero or non-finite GamC={} (fallback={}); skipping SACT to "
+            "prevent NaN (IT={} ka={} ist={} j={})",
+            isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+        return 0.0;
+      };
+      const double masdj_den = pm.MASDJ ? pm.MASDJ[ja][PI_DEN] : 0.0;
 
       switch (SS_SACT_CODE) // individual SACT model code for surface species
       {
@@ -1555,6 +1602,11 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. IT={} k= {} ist= {}",
               dentt, dentsn, pm.IT, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, pa_p->DNS, "SACT_LAN_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
@@ -1590,22 +1642,16 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = pm.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (pm.SATX[ja][XL_SI] >= 0 && pm.SATX[ja][XL_SI] < NSURFSITES)
-                 ? pm.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (pm.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJC = (XSk[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJC = (XSk[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum density of all competing surface species instead of GamJ
         // correct by subtracting =SOH surface solvent?
         thetaC = 1.0;
-        GamC = GamS[si]; // site type full coverage density parameter Nfsp
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_LAN_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         // May be needed to make this optional
         thetaJC = GamJC / GamC; // sum of surf species coverage fraction
         q2theta = update_q2_theta(thetaJC);
@@ -1638,23 +1684,17 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = pm.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (pm.SATX[ja][XL_SI] >= 0 && pm.SATX[ja][XL_SI] < NSURFSITES)
-                 ? pm.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (pm.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJC = (XSs[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJC = (XSs[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum covered sites of all competing surface species of various
         // denticity instead of GamJ. XSs[si] accounts for sites consumption by
         // mobile and rotating surface species of different denticity
         thetaC = 1.0;
-        GamC = GamS[si];        // full site type occupation density parameter
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_LMDX_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         thetaJC = GamJC / GamC; // sum of surf sites coverage fraction
         q2theta = update_q2_theta(thetaJC);
         // truncated difference of sites sum coverage fraction and
@@ -1682,19 +1722,14 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
                             dentsn, pm.IT, ka, ist);
           // break; // potentially error? // so far only one site type used
         }
-        // Find out which site type is used
-        si = (pm.SATX[ja][XL_SI] >= 0 && pm.SATX[ja][XL_SI] < NSURFSITES)
-                 ? pm.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (pm.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
+        si = resolve_site_index(ja);
+        GamJ = xj * 1e6 / area_factor / 1.66054;
+        thetaC = 1.0;
+        GamC = resolve_gam_c(GamC, GamS[si], "SACT_QCA_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
           break;
         }
-        GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
-        thetaC = 1.0;
-        // GamC = GamS[si]; // site type density parameter
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         q2theta = update_q2_theta(thetaJ, thetaC, dentt);
         q1theta = update_q2_theta(thetaJ, thetaC, 1);
@@ -1726,23 +1761,17 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = pm.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (pm.SATX[ja][XL_SI] >= 0 && pm.SATX[ja][XL_SI] < NSURFSITES)
-                 ? pm.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (pm.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJ = xj * 1e6 / (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
-        GamJC = (XSk[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * pm.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJ = xj * 1e6 / area_factor / 1.66054;
+        GamJC = (XSk[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum density of all competing surface species instead of GamJ
         // correct by subtracting =SOH surface solvent?
         thetaC = 1.0;
-        GamC = GamS[si]; // site type full coverage density parameter Nfsp
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_FFG_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         // May be needed to make this optional (use that from MASDJ)
         thetaJ = GamJ / GamC;   // surf species site coverage fraction
         thetaJC = GamJC / GamC; // sum of surf species coverage fraction
@@ -1770,6 +1799,11 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. IT={} ka= {} ist= {}",
               dentt, dentsn, pm.IT, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, pa_p->DNS, "SACT_FFG_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
@@ -1799,6 +1833,11 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
               dentt, dentsn, pm.IT, ka, ist);
           // break; // potentially severe error
         }
+        GamC = resolve_gam_c(GamC, pa_p->DNS, "SACT_PIV_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
         q2theta = update_q2_theta(thetaJ);
@@ -1812,7 +1851,8 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
         else {
           // Calculation of the Pivovarov 98 exponential correction term
           //          double pivovar = xj0 / (xj0 + xj * (cN - 1));
-          double pivovar = GamC / (GamC + GamJ * (cN - 1));
+          const double piv_den = GamC + GamJ * (cN - 1);
+          double pivovar = (std::fabs(piv_den) > 1e-15) ? (GamC / piv_den) : 1.0;
           eF = cN * alpF * thetaJ * pivovar;
         }
         pm.lnGam[j] = ISAT + eF;
@@ -1830,6 +1870,11 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. IT={} ka= {} ist= {}",
               dentt, dentsn, pm.IT, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, pa_p->DNS, "SACT_VIR_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         ISAT = 0.0;
@@ -1934,6 +1979,15 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
     }
 
     if (pm.PHC[k] != PH_ADSSBEIL && pm.Lads > 0 && ja >= 0 && ja < pm.Lads) {
+      if (!std::isfinite(pm.lnGam[j])) {
+        ipm_logger->warn(
+            "SurfaceActivityCoeff: resetting non-finite lnGam={} at j={} IT={}",
+            pm.lnGam[j], j, pm.IT);
+        pm.lnGam[j] = 0.0;
+        sact_gain = 0.0;
+      }
+      if (!std::isfinite(sact_gain))
+        sact_gain = 0.0;
       raw_gam[static_cast<size_t>(ja)] = pm.lnGam[j];
       gain_vec[static_cast<size_t>(ja)] = sact_gain;
       active_mask[static_cast<size_t>(ja)] = 1;
@@ -1959,6 +2013,10 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       if (jj_a < 0 || jj_a >= pm.Lads ||
           !active_mask[static_cast<size_t>(jj_a)])
         continue;
+      if (!std::isfinite(raw_gam[static_cast<size_t>(jj_a)])) {
+        raw_gam[static_cast<size_t>(jj_a)] = 0.0;
+        pm.lnGam[jj] = 0.0;
+      }
       any_active = true;
       max_gain = std::max(max_gain, gain_vec[static_cast<size_t>(jj_a)]);
       auto &ss = st.sp[static_cast<size_t>(jj_a)];
@@ -2079,12 +2137,14 @@ long int TMultiBase::denticity_num_site_types(long int j) {
 // GamC - total site density or total surface density in 1/nm2 (GamC)
 double TMultiBase::update_q2_gamma(double GamJS, double GamC,
                                    long int denticity) {
+  if (!std::isfinite(GamC) || GamC <= 0.0)
+    return 1.0;
   double delta = (denticity > 0) ? (double)denticity : 1.0;
   const BASE_PARAM *pa_p = base_param();
   double rIEPS = pa_p->IEPS * GamC; // relative IEPS
   if (rIEPS <= 0.0 || rIEPS > 0.05 * GamC)
     rIEPS = 1e-3 * GamC;
-  if (GamJS < 0.0)
+  if (!std::isfinite(GamJS) || GamJS < 0.0)
     GamJS = 0.0;
   double u = GamJS * delta;
   double Gam_lim = GamC - rIEPS;
@@ -2110,12 +2170,14 @@ double TMultiBase::update_q2_gamma(double GamJS, double GamC,
 // 1)
 double TMultiBase::update_q2_theta(double thetaS, double thetaC,
                                    long int denticity) {
+  if (!std::isfinite(thetaC) || thetaC <= 0.0)
+    return 1.0;
   double delta = (denticity > 0) ? (double)denticity : 1.0;
   const BASE_PARAM *pa_p = base_param();
   double tIEPS = pa_p->IEPS * thetaC; // relative IEPS for theta
   if (tIEPS <= 0.0 || tIEPS > 0.05 * thetaC)
     tIEPS = 1e-3 * thetaC;
-  if (thetaS < 0.0)
+  if (!std::isfinite(thetaS) || thetaS < 0.0)
     thetaS = 0.0;
   double u = thetaS * delta;
   double theta_lim = thetaC - tIEPS;

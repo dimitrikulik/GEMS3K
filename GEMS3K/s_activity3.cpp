@@ -371,7 +371,7 @@ long int TActivity::CalculateActivityCoefficients(long int LinkMode) {
   for (k = 0; k < act.FI; k++) { // loop on phases
     jb = je;
     je += act.L1[k];
-    if (act.L1[k] == 1)
+    if (k >= act.FIs || act.L1[k] <= 1)
       goto END_LOOP;
     sMod = act.sMod[k];
     // if( sMod[SGM_MODE] == SM_IDEAL )  Comm.out 29.11.2010 by DK to introduce

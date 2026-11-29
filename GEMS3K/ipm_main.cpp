@@ -35,6 +35,7 @@
 #include "ms_multi.h"
 #include "v_service.h"
 #include <chrono>
+#include <cmath>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 // Thread-safe logger to stdout with colors
@@ -1304,88 +1305,85 @@ long int TMultiBase::CheckMassBalanceResiduals(double *Y) {
 /// decrease in G(X)
 //
 double TMultiBase::OptimizeStepSize(double LM) {
-  double A, B, C, LM1, LM2;
-  double FX1, FX2;
-  A = 0.0;
-  B = LM;
-  if (LM < 2.)
-    C = .05 * LM;
-  else
-    C = .1;
-  if (B - A < C)
-    goto OCT;
-  LM1 = A + .382 * (B - A);
-  LM2 = A + .618 * (B - A);
+  if (!std::isfinite(LM) || LM <= 0.0)
+    return 0.0;
 
-  FX1 = GX(LM1);
-  FX2 = GX(LM2);
+  double A = 0.0;
+  double B = LM;
+  double C = (LM < 2.) ? (0.05 * LM) : 0.1;
+  if (!(B - A >= C))
+    return A + (B - A) / 2.0;
 
-SH1:
-  if (fabs(FX1 - FX2) <=
-      ((fabs(FX1) < fabs(FX2) ? fabs(FX2) : fabs(FX1)) * 1e-13)) {
-    // When trace EDL sorption changes are smaller than bulk |FX| * 1e-13
-    // (mainly solvent water offset), refine on [A, B] using the cancellation-
-    // free directional derivative dG/d(lambda) when no SACT relaxation is active
-    // (site-balance PH_ADSSBEIL models with fixed pm.G during line search).
-    bool has_sact_phase = false;
-    for (long int kk = 0; kk < pm.FIs; ++kk) {
-      if (pm.PHC[kk] == PH_SORPTION || pm.PHC[kk] == PH_POLYEL) {
-        has_sact_phase = true;
-        break;
-      }
-    }
-    if (!has_sact_phase && hasActiveEDLSorption() && B > C) {
-      double lo = A;
-      double hi = std::min({B, 0.95 * LM, 2.0});
-      if (hi > lo) {
-        double d_lo = DirectionalDerivativeGX(lo);
-        if (d_lo < 0.0) {
-          double d_hi = DirectionalDerivativeGX(hi);
-          if (d_hi <= 0.0)
-            return hi;
-          for (int it_b = 0; it_b < 14 && (hi - lo) > 1e-3 * std::max(1.0, hi);
-               ++it_b) {
-            const double mid = 0.5 * (lo + hi);
-            const double d_mid = DirectionalDerivativeGX(mid);
-            if (d_mid < 0.0)
-              lo = mid;
-            else
-              hi = mid;
-          }
-          return 0.5 * (lo + hi);
+  double LM1 = A + 0.382 * (B - A);
+  double LM2 = A + 0.618 * (B - A);
+
+  double FX1 = GX(LM1);
+  double FX2 = GX(LM2);
+  if (!std::isfinite(FX1) || !std::isfinite(FX2))
+    return 0.0;
+
+  constexpr int kMaxGoldenIter = 200;
+  for (int iter = 0; iter < kMaxGoldenIter; ++iter) {
+    if (!std::isfinite(FX1) || !std::isfinite(FX2))
+      return A;
+    if (fabs(FX1 - FX2) <=
+        ((fabs(FX1) < fabs(FX2) ? fabs(FX2) : fabs(FX1)) * 1e-13)) {
+      // When trace EDL sorption changes are smaller than bulk |FX| * 1e-13
+      // (mainly solvent water offset), refine on [A, B] using the cancellation-
+      // free directional derivative dG/d(lambda) when no SACT relaxation is active
+      // (site-balance PH_ADSSBEIL models with fixed pm.G during line search).
+      bool has_sact_phase = false;
+      for (long int kk = 0; kk < pm.FIs; ++kk) {
+        if (pm.PHC[kk] == PH_SORPTION || pm.PHC[kk] == PH_POLYEL) {
+          has_sact_phase = true;
+          break;
         }
       }
+      if (!has_sact_phase && hasActiveEDLSorption() && B > C) {
+        double lo = A;
+        double hi = std::min({B, 0.95 * LM, 2.0});
+        if (hi > lo) {
+          double d_lo = DirectionalDerivativeGX(lo);
+          if (d_lo < 0.0) {
+            double d_hi = DirectionalDerivativeGX(hi);
+            if (d_hi <= 0.0)
+              return hi;
+            for (int it_b = 0;
+                 it_b < 14 && (hi - lo) > 1e-3 * std::max(1.0, hi); ++it_b) {
+              const double mid = 0.5 * (lo + hi);
+              const double d_mid = DirectionalDerivativeGX(mid);
+              if (d_mid < 0.0)
+                lo = mid;
+              else
+                hi = mid;
+            }
+            return 0.5 * (lo + hi);
+          }
+        }
+      }
+      break; // Important fix of loss of IPM3 convergence (fix by Svitlana SD
+             // on 5.Mar.2020)
     }
-    goto OCT; // Important fix of loss of IPM3 convergence (fix by Svitlana SD
-              // on 5.Mar.2020)
+    if (FX1 > FX2) {
+      A = LM1;
+      if (!(B - A >= C))
+        break;
+      LM1 = LM2;
+      FX1 = FX2;
+      LM2 = A + 0.618 * (B - A);
+      FX2 = GX(LM2);
+    } else {
+      B = LM2;
+      if (!(B - A >= C))
+        break;
+      LM2 = LM1;
+      FX2 = FX1;
+      LM1 = A + 0.382 * (B - A);
+      FX1 = GX(LM1);
+    }
   }
-  if (FX1 > FX2) // && fabs(FX1 - FX2) > ( (fabs(FX1) < fabs(FX2) ? fabs(FX2) :
-                 // fabs(FX1)) * 1e-16 ))
-    goto SH2;
-  else
-    goto SH3;
-SH2:
-  A = LM1;
-  if (B - A < C)
-    goto OCT;
-  LM1 = LM2;
-  FX1 = FX2;
-  LM2 = A + .618 * (B - A);
-  FX2 = GX(LM2);
-
-  goto SH1;
-SH3:
-  B = LM2;
-  if (B - A < C)
-    goto OCT;
-  LM2 = LM1;
-  FX2 = FX1;
-  LM1 = A + .382 * (B - A);
-  FX1 = GX(LM1);
-  goto SH1;
-OCT:
-  LM1 = A + (B - A) / 2;
-  return (LM1);
+  LM1 = A + (B - A) / 2.0;
+  return std::isfinite(LM1) ? LM1 : 0.0;
 }
 
 //===================================================================
@@ -1817,6 +1815,22 @@ long int TMultiBase::MakeAndSolveSystemOfLinearEquations(long int N,
 #endif
   }
 
+  for (ii = 0; ii < N; ii++) {
+    if (!std::isfinite(B[(int)ii])) {
+      ipm_logger->error(
+          "MakeAndSolveSystemOfLinearEquations: non-finite dual solution "
+          "B[{}]={} at IT={} (initAppr={})",
+          ii, B[(int)ii], pm.IT, initAppr);
+#ifdef GEMS3K_BENCHMARK_DIAGNOSTICS
+      pm.SolveTimeMs += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - solve_t0)
+                            .count();
+      pm.CondNumTimeMs += diag_ms;
+#endif
+      return 1;
+    }
+  }
+
   if (initAppr) {
     for (ii = 0; ii < N; ii++)
       pm.Uefd[ii] = B[(int)ii];
@@ -1929,15 +1943,19 @@ double TMultiBase::StepSizeEstimate(bool initAppr) {
 
   if (initAppr) {
     if (Z == -1)
-      LM = pm.PCI;
+      LM = (!std::isfinite(pm.PCI) || pm.PCI < 0.0) ? 0.0 : pm.PCI;
     else
       LM *= .95; // Smoothing of final lambda value
   } else {
     if (Z == -1) {
-      LM = 1. / sqrt(pm.PCI); // Might cause infinite loop in OptimizeStepSize()
-                              // if PCI is too low?
+      if (!std::isfinite(pm.PCI) || pm.PCI <= 0.0)
+        LM = 0.0;
+      else
+        LM = 1. / sqrt(pm.PCI); // Guarded against non-finite / non-positive PCI
     }
     //     LM = min( LM, 10./pm.DX );
+    if (!std::isfinite(LM) || LM < 0.0)
+      LM = 0.0;
     LM = min(LM,
              1.0e10); // Set an empirical upper limit for LM to prevent freezing
   }

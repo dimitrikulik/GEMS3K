@@ -763,7 +763,7 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
   for (k = 0; k < pm.FI; k++) { // loop on phases
     jb = je;
     je += pm.L1[k];
-    if (pm.L1[k] == 1)
+    if (k >= pm.FIs || pm.L1[k] <= 1)
       goto END_LOOP;
     ka = k - (pm.FIs - pm.FIa);
     sMod = pm.sMod[k];
