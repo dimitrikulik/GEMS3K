@@ -609,18 +609,27 @@ double TMultiBase::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
   if (k >= pm.FIs)
     return F0;
   // Smoothing procedure for highly non-ideal systems
-  if (pm.sMod[k][SGM_MODE] != SM_IDEAL ||
+  if (pm.sMod[k][SGM_MODE] != SM_IDEAL || phaseIsSublatticeSS(k) ||
       pm.PHC[k] == PH_ADSSBEIL || pm.PHC[k] == PH_SORPTION ||
       pm.PHC[k] == PH_POLYEL || pm.PHC[k] == PH_ADSORPT)
   {
     double SmoSensT = 1e-5; // to be adjusted
     dF0 = F0 - Fold;
+    double sf = SmoothingFactor();
+    if (pm.FitVar[4] >= 0.0 && sf >= 0.999 &&
+        sublat_relax_state.omega_sys < 0.999) {
+      sf = sublat_relax_state.omega_sys;
+    }
     if (pm.X[j] > std::min(pm.lowPosNum, pm.DcMinM) && fabs(dF0) >= SmoSensT) {
-      double sf = SmoothingFactor();
       // Note: When sf >= 0.999 (Pa_DGC == 0), EDL potentials (XpsiA/B/C) are already
       // adaptively relaxed per plane in CalculateActivityCoefficients() so F0 stays
       // thermodynamically consistent with the active potentials.
       F0 = Fold + dF0 * sf; // Changed 18.06.2008 DK
+    }
+    if (phaseIsSublatticeSS(k) && pm.FitVar[4] >= 0.0 && sf < 0.999 &&
+        pm.Wx && pm.Wx[j] > 1.0e-16 && pm.X[j] > pm.DcMinM * 100.0) {
+      sublat_relax_state.max_lag =
+          std::max(sublat_relax_state.max_lag, (1.0 - sf) * std::fabs(dF0));
     }
   }
   // Add smoothing in case of SATC application in sorption models?
@@ -919,6 +928,104 @@ double TMultiBase::DirectionalDerivativeGX(double LM) {
       dG -= mu_Xw * (X_asym / XFw);
     if (X_sym > 0.0 && XF > 0.0)
       dG -= mu_XF * (X_sym / XF);
+    j = i;
+  }
+  return dG;
+}
+
+double TMultiBase::DirectionalDerivativeGX_Sublat(double LM) {
+  if (LM < pm.lowPosNum) {
+    for (long int i = 0; i < pm.L; ++i)
+      pm.X[i] = pm.Y[i];
+  } else {
+    for (long int i = 0; i < pm.L; ++i) {
+      pm.X[i] = pm.Y[i] + LM * pm.MU[i];
+      if (pm.X[i] < pm.DcMinM)
+        pm.X[i] = 0.0;
+    }
+  }
+  TotalPhasesAmounts(pm.X, pm.XF, pm.XFA);
+
+  double dG = 0.0;
+  const double y_min = std::min(pm.lowPosNum, pm.DcMinM);
+  long int j = 0;
+  for (long int k = 0; k < pm.FI; ++k) {
+    const long int i = j + pm.L1[k];
+    const double YF = pm.YF[k];
+    const double XF = pm.XF[k];
+    double YFw = 0.0;
+    double XFw = 0.0;
+    if (pm.FIs && k < pm.FIs) {
+      YFw = pm.YFA[k];
+      XFw = pm.XFA[k];
+    }
+    const bool has_w =
+        ((pm.PHC[k] == PH_AQUEL && XFw >= pm.XwMinM && YFw >= pm.XwMinM) ||
+         ((pm.PHC[k] == PH_SORPTION || pm.PHC[k] == PH_POLYEL) &&
+          XFw >= pm.ScMinM && YFw >= pm.ScMinM));
+
+    if (!(pm.FIs && k < pm.FIs)) {
+      if (XF < pm.PhMinM || YF < pm.PhMinM) {
+        j = i;
+        continue;
+      }
+    } else if ((XF < pm.DSM || YF < pm.DSM) && !has_w) {
+      j = i;
+      continue;
+    }
+
+    const double dlnXF = (LM < pm.lowPosNum || YF <= 0.0 || XF <= 0.0)
+                             ? 0.0
+                             : std::log1p((XF - YF) / YF);
+    const double dlnXw =
+        (!has_w || LM < pm.lowPosNum) ? 0.0 : std::log1p((XFw - YFw) / YFw);
+
+#ifdef NOMUPNONLOGTERM
+    const bool use_tail = false;
+#else
+    const bool use_tail =
+        has_w && (k >= pm.FIs || pm.sMod[k][SPHAS_TYP] != SM_AQPITZ);
+#endif
+    double d_asTail = 0.0;
+    double d_invTail = 0.0;
+    if (use_tail && LM >= pm.lowPosNum && XF > 0.0 && YF > 0.0 &&
+        XFw > 0.0 && YFw > 0.0) {
+      d_asTail = (YFw / YF) - (XFw / XF);
+      d_invTail = (YF / YFw) - (XF / XFw);
+    }
+
+    for (long int jj = j; jj < i; ++jj) {
+      const double y = pm.Y[jj];
+      const double mu = pm.MU[jj];
+      const double w = pm.W[jj];
+      if (y <= y_min || w <= 0.0 || mu == 0.0)
+        continue;
+      // Subtract sum_j mu_j * (Au)_j = 0 so F_j(0) - (Au)_j = -MU[j] / W[j],
+      // eliminating bulk pm.G[j] cancellation against machine-epsilon sum A*mu.
+      double df = -mu / w;
+      if (LM >= pm.lowPosNum) {
+        const double rel = (LM * mu) / y;
+        if (rel <= -1.0 + 1e-15)
+          return +1.0e300;
+        const double dlnx = std::log1p(rel);
+        switch (pm.DCCW[jj]) {
+        case DC_ASYM_SPECIES:
+          df += dlnx - dlnXw + d_asTail;
+          break;
+        case DC_ASYM_CARRIER:
+          df += dlnx - dlnXF + d_asTail + d_invTail;
+          break;
+        case DC_SYMMETRIC:
+          df += dlnx - dlnXF;
+          break;
+        case DC_SINGLE:
+          break;
+        default:
+          break;
+        }
+      }
+      dG += mu * df;
+    }
     j = i;
   }
   return dG;
@@ -1308,7 +1415,10 @@ long int TMultiBase::SpeciationCleanup(double AmountCorrectionThreshold,
               bool isSorptionPhase = (pm.PHC[k] == PH_SORPTION || pm.PHC[k] == PH_POLYEL ||
                                       pm.PHC[k] == PH_ADSSBEIL || pm.PHC[k] == PH_ADSORPT ||
                                       pm.PHC[k] == PH_IONEX);
-              if (!isSorptionPhase || Yj <= AmountCorrectionThreshold || (pm.YF[k] > 0.0 && Yj / pm.YF[k] <= 0.05)) {
+              if (phaseIsSublatticeSS(k)) {
+                // Skip decoupled 1-site Yj/exp(MjuDiff) cleanup on multi-site SS;
+                // IPM sublattice relaxation + convergence gate already equilibrate trace endmembers.
+              } else if (!isSorptionPhase || Yj <= AmountCorrectionThreshold || (pm.YF[k] > 0.0 && Yj / pm.YF[k] <= 0.05)) {
                 YjCleaned = Yj / exp(MjuDiff);
                 if (isSorptionPhase && fabs(YjCleaned - Yj) > AmountCorrectionThreshold) {
                   if (YjCleaned > Yj)
@@ -1614,7 +1724,10 @@ long int TMultiBase::PhaseSelectionSpeciationCleanup(long int &kfr,
               bool isSorptionPhase = (pm.PHC[k] == PH_SORPTION || pm.PHC[k] == PH_POLYEL ||
                                       pm.PHC[k] == PH_ADSSBEIL || pm.PHC[k] == PH_ADSORPT ||
                                       pm.PHC[k] == PH_IONEX);
-              if (!isSorptionPhase || Yj <= AmountThreshold || (PhaseAmount > 0.0 && Yj / PhaseAmount <= 0.05)) {
+              if (phaseIsSublatticeSS(k)) {
+                // Skip decoupled 1-site Yj/exp(MjuDiff) cleanup on multi-site SS;
+                // IPM sublattice relaxation + convergence gate already equilibrate trace endmembers.
+              } else if (!isSorptionPhase || Yj <= AmountThreshold || (PhaseAmount > 0.0 && Yj / PhaseAmount <= 0.05)) {
                 YjCleaned =
                     Yj / exp(MjuDiff); // also applies to a DC in a solution phase
                 if (isSorptionPhase && fabs(YjCleaned - Yj) > AmountThreshold) {

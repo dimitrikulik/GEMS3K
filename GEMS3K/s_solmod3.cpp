@@ -2702,7 +2702,7 @@ long int TCEFmod::IdealMixing() {
         dgm_dysis = 0.0;
         for( m=0; m < NMoi; m++ ) { // Looking through moieties
             s = Sub[m];
-            if (KronDelta(j, s, m) & (y[s][m] > 1.0e-24)) {
+            if (KronDelta(j, s, m) & (y[s][m] > 1.0e-32)) {
                 dgm_dysis += mns[s] * (1 + log(y[s][m]));
             }
         } // m
@@ -2711,7 +2711,7 @@ long int TCEFmod::IdealMixing() {
         dgm_dyjs = 0.0;
         for( m=0; m < NMoi; m++ ) { // Looking through moieties
             s = Sub[m];
-            if (y[s][m] > 1.0e-24)
+            if (y[s][m] > 1.0e-32)
                 dgm_dyjs += y[s][m] * mns[s] * (1 + log(y[s][m]));
         } // m
 

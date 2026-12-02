@@ -504,9 +504,10 @@ mEFD: // Mass balance refinement (formerly EnterFeasibleDomain())
       CalculateConcentrations(pm.X, pm.XF,
                               pm.XFA); // also ln activities (DualTh)
       if (pm.PD >= 2) {
-        if (hasActiveEDLSorption()) {
+        if (hasActiveEDLSorption() || hasActiveSublatticeSS()) {
           // Post-IPM cleanup/MBR is final: commit exact GouyChapman()
-          // potentials matching pm.X without re-damping toward stale iterates.
+          // potentials and sublattice activity coefficients matching pm.X
+          // without re-damping toward stale iterates.
           const double saved_fitvar4 = pm.FitVar[4];
           pm.FitVar[4] = -1.0;
           CalculateActivityCoefficients(LINK_UX_MODE);
@@ -1045,11 +1046,14 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
   if (!pm.K2) {
     resetEDLPotentialState();
     resetSACTRelaxState();
+    resetSublatRelaxState();
   } else {
     edl_psi_state.last_it = -999;
     edl_psi_state.max_psi_lag = 0.0;
     sact_relax_state.last_it = -999;
     sact_relax_state.max_lag = 0.0;
+    sublat_relax_state.last_it = -999;
+    sublat_relax_state.max_lag = 0.0;
   }
   status = 0;
   if (pm.FIs)
@@ -1065,6 +1069,10 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
   //----------------------------------------------------------------------------
   //  Main loop of IPM iterations
   double last_edl_pci = 0.0;
+  double prev_sublat_lag = 1e30;
+  double prev_sublat_dmu = 1e30;
+  long int sublat_stall_cnt = 0;
+  long int sublat_post_pci_cnt = 0;
   for (IT1 = 0; IT1 < pa_p->IIM; IT1++, pm.IT++, pm.ITG++) {
     StatusDivg = false;
     pm.NR = pm.N;
@@ -1209,9 +1217,56 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
       }
     }
 
-    if (pm.PCI <= pm.DXM && edl_converged &&
+    bool sublat_converged = true;
+    double sublat_max_dmu = 0.0;
+    if (hasActiveSublatticeSS()) {
+      long int jb_k = 0;
+      for (long int kk = 0; kk < pm.FIs; ++kk) {
+        const long int je_k = jb_k + pm.L1[kk];
+        if (phaseIsSublatticeSS(kk) && pm.XF[kk] > pm.DSM) {
+          const double y_floor =
+              std::max(1.0e-16 * pm.XF[kk], pm.DcMinM * 100.0);
+          for (long int jj = jb_k; jj < je_k; ++jj) {
+            if (pm.Y[jj] > y_floor && pm.W[jj] > 0.0) {
+              if ((pm.DUL[jj] < 1e6 && pm.Y[jj] >= pm.DUL[jj] - 1.0e-12) ||
+                  (pm.DLL[jj] > 0.0 && pm.Y[jj] <= pm.DLL[jj] + 1.0e-12))
+                continue;
+              sublat_max_dmu =
+                  std::max(sublat_max_dmu, fabs(pm.MU[jj]) / pm.W[jj]);
+            }
+          }
+        }
+        jb_k = je_k;
+      }
+      const bool strict_ok = (sublat_relax_state.max_lag <= 2.0e-2 &&
+                              sublat_max_dmu <= 2.0e-2);
+      if (!strict_ok && pm.PCI <= pm.DXM) {
+        sublat_post_pci_cnt++;
+        if (sublat_relax_state.max_lag < prev_sublat_lag * 0.99 ||
+            sublat_max_dmu < prev_sublat_dmu * 0.99) {
+          prev_sublat_lag = std::min(prev_sublat_lag, sublat_relax_state.max_lag);
+          prev_sublat_dmu = std::min(prev_sublat_dmu, sublat_max_dmu);
+          sublat_stall_cnt = 0;
+        } else {
+          sublat_stall_cnt++;
+        }
+      } else {
+        sublat_stall_cnt = 0;
+        if (strict_ok || pm.PCI > pm.DXM * 10.0)
+          sublat_post_pci_cnt = 0;
+      }
+      const bool stall_ok =
+          (pm.PCI <= pm.DXM &&
+           ((sublat_stall_cnt >= 60 &&
+             sublat_relax_state.max_lag <= 8.0e-2 && sublat_max_dmu <= 8.0e-2) ||
+            (sublat_post_pci_cnt >= 200 &&
+             sublat_relax_state.max_lag <= 1.5e-1 && sublat_max_dmu <= 1.5e-1)));
+      sublat_converged = strict_ok || stall_ok;
+    }
+
+    if (pm.PCI <= pm.DXM && edl_converged && sublat_converged &&
         edl_psi_state.max_psi_lag <= 1e-4 &&
-        sact_relax_state.max_lag <= 5e-3) // Dikin + EDL + SACT self-consistency!
+        sact_relax_state.max_lag <= 5e-3) // Dikin + EDL + SACT + sublattice self-consistency!
       goto CONVERGED;
     if (nCNud > 0L &&
         (IT1 >= cnr - 2 && IT1 >= 2)) // finish here because u vector diverges
@@ -1328,10 +1383,11 @@ double TMultiBase::OptimizeStepSize(double LM) {
       return A;
     if (fabs(FX1 - FX2) <=
         ((fabs(FX1) < fabs(FX2) ? fabs(FX2) : fabs(FX1)) * 1e-13)) {
-      // When trace EDL sorption changes are smaller than bulk |FX| * 1e-13
-      // (mainly solvent water offset), refine on [A, B] using the cancellation-
-      // free directional derivative dG/d(lambda) when no SACT relaxation is active
-      // (site-balance PH_ADSSBEIL models with fixed pm.G during line search).
+      // When trace EDL sorption or trace sublattice solid-solution changes
+      // are smaller than bulk |FX| * 1e-13 (mainly solvent water offset),
+      // refine on [A, B] using the cancellation-free directional derivative
+      // dG/d(lambda) when no SACT relaxation is active (fixed pm.G during
+      // line search).
       bool has_sact_phase = false;
       for (long int kk = 0; kk < pm.FIs; ++kk) {
         if (pm.PHC[kk] == PH_SORPTION || pm.PHC[kk] == PH_POLYEL) {
@@ -1339,19 +1395,26 @@ double TMultiBase::OptimizeStepSize(double LM) {
           break;
         }
       }
-      if (!has_sact_phase && hasActiveEDLSorption() && B > C) {
+      const bool has_sublat = hasActiveSublatticeSS();
+      if (!has_sact_phase && (hasActiveEDLSorption() || has_sublat) &&
+          (B > C || has_sublat)) {
         double lo = A;
-        double hi = std::min({B, 0.95 * LM, 2.0});
+        const double max_hi = has_sublat ? 1.0 : 2.0;
+        double hi = std::min({B, 0.95 * LM, max_hi});
         if (hi > lo) {
-          double d_lo = DirectionalDerivativeGX(lo);
+          auto eval_dG = [&](double lam) {
+            return has_sublat ? DirectionalDerivativeGX_Sublat(lam)
+                              : DirectionalDerivativeGX(lam);
+          };
+          double d_lo = eval_dG(lo);
           if (d_lo < 0.0) {
-            double d_hi = DirectionalDerivativeGX(hi);
+            double d_hi = eval_dG(hi);
             if (d_hi <= 0.0)
               return hi;
             for (int it_b = 0;
                  it_b < 14 && (hi - lo) > 1e-3 * std::max(1.0, hi); ++it_b) {
               const double mid = 0.5 * (lo + hi);
-              const double d_mid = DirectionalDerivativeGX(mid);
+              const double d_mid = eval_dG(mid);
               if (d_mid < 0.0)
                 lo = mid;
               else

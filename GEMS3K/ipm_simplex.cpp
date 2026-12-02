@@ -876,7 +876,7 @@ void TMultiBase::InitalizeGEM_IPM_Data() // Reset internal data formerly MultiIn
             for( j=jb; j< je; j++ )
             {
                pm.lnGmo[j] = pm.lnGam[j];
-               if( fabs( pm.lnGam[j] ) <= 84. )
+               if( fabs( pm.lnGam[j] ) < 700. )
       //                pm.Gamma[j] = exp( pm.lnGam[j] );
                       pm.Gamma[j] = PhaseSpecificGamma( j, jb, je, kk, 0 );
                else pm.Gamma[j] = 1.0;
@@ -926,6 +926,7 @@ void TMultiBase::GEM_IPM_Init()
    // so consecutive GEM_run() calls cannot leak prior potentials or lnGam history.
    resetEDLPotentialState();
    resetSACTRelaxState();
+   resetSublatRelaxState();
    int i,j,k;
 
    for( i=0; i<pm.N; i++ )

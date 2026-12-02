@@ -978,6 +978,13 @@ protected:
     std::vector<SactSpeciesRelaxState> sp;
     double max_lag = 0.0;
   } sact_relax_state;
+
+  // Analytical multi-site sublattice SS damping state during IPM
+  struct SublatRelaxState {
+    long int last_it = -999;
+    double max_lag = 0.0;
+    double omega_sys = 1.0;
+  } sublat_relax_state;
   void Alloc_uDD(long int newN);
   void Free_uDD();
   void Reset_uDD(long int cr, bool trace = false);
@@ -1042,6 +1049,7 @@ protected:
                                     double logXw, char DCCW);
   double GX(double LM);
   double DirectionalDerivativeGX(double LM);
+  double DirectionalDerivativeGX_Sublat(double LM);
   void ConvertDCC();
   long int getXvolume();
 
@@ -1109,6 +1117,10 @@ protected:
   bool hasActiveEDLSorption() const;
   bool phaseHasActiveEDL(long int k) const;
   void resetSACTRelaxState();
+  void resetSublatRelaxState();
+  bool phaseIsSublatticeSS(long int k) const;
+  bool hasActiveSublatticeSS() const;
+  double computeSublatticeSmoothingFactor() const;
   // Built-in activity coefficient models
   // Generic solution model calls
   void SolModCreate(

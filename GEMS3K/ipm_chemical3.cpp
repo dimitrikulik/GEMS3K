@@ -81,6 +81,167 @@ bool TMultiBase::hasActiveEDLSorption() const {
   return false;
 }
 
+void TMultiBase::resetSublatRelaxState() {
+  sublat_relax_state.last_it = -999;
+  sublat_relax_state.max_lag = 0.0;
+  sublat_relax_state.omega_sys = 1.0;
+}
+
+bool TMultiBase::phaseIsSublatticeSS(long int k) const {
+  if (k < 0 || k >= pm.FIs || !pm.LsMdc || !pm.sMod || !pm.L1 || !pm.PHC)
+    return false;
+  if (pm.L1[k] <= 1)
+    return false;
+  const char phc = pm.PHC[k];
+  if (phc != PH_SINCOND && phc != PH_SINDIS && phc != PH_LIQUID &&
+      phc != PH_SIMELT && phc != PH_HCARBL)
+    return false;
+  const long int nSub = pm.LsMdc[k * 3 + 1];
+  const long int nMoi = pm.LsMdc[k * 3 + 2];
+  if (nSub <= 0 || nMoi <= 0)
+    return false;
+  const char mod_code = pm.sMod[k][SPHAS_TYP];
+  return (mod_code == SM_IDEAL || mod_code == SM_BERMAN ||
+          mod_code == SM_CEF || mod_code == SM_MBW);
+}
+
+bool TMultiBase::hasActiveSublatticeSS() const {
+  if (pm.FIs <= 0 || !pm.XF)
+    return false;
+  for (long int k = 0; k < pm.FIs; ++k) {
+    if (phaseIsSublatticeSS(k) && pm.XF[k] > pm.DSM)
+      return true;
+  }
+  return false;
+}
+
+double TMultiBase::computeSublatticeSmoothingFactor() const {
+  if (pm.FIs <= 0 || !pm.XF || !pm.LsMdc || !pm.MoiSN || !pm.L1 || !pm.Wx)
+    return 1.0;
+  double max_g_sys = 0.0;
+  long int jmb = 0;
+  long int jb = 0;
+  long int jpb = 0;
+  for (long int k = 0; k < pm.FIs; ++k) {
+    const long int nComp = pm.L1[k];
+    const long int nSub = pm.LsMdc[k * 3 + 1];
+    const long int nMoi = pm.LsMdc[k * 3 + 2];
+    const long int stride = nSub * nMoi * nComp;
+    const long int nPar = pm.LsMod ? pm.LsMod[k * 3] : 0;
+    const long int nPcoef = pm.LsMod ? pm.LsMod[k * 3 + 2] : 0;
+    const long int p_stride = nPar * nPcoef;
+    if (phaseIsSublatticeSS(k) && pm.XF[k] > pm.DSM && nSub > 0 && nMoi > 0 &&
+        nComp > 1) {
+      const double *aMoiSN = pm.MoiSN + jmb;
+      std::vector<double> mns_sub(static_cast<size_t>(nSub), 0.0);
+      std::vector<double> y_sm(static_cast<size_t>(nSub * nMoi), 0.0);
+      double max_g_sub = 0.0;
+      for (long int s = 0; s < nSub; ++s) {
+        int cnt = 0;
+        for (long int m = 0; m < nMoi; ++m) {
+          for (long int jc = 0; jc < nComp; ++jc) {
+            if (aMoiSN[(jc * nSub + s) * nMoi + m] > 1.0e-12) {
+              cnt++;
+              break;
+            }
+          }
+        }
+        double M_s = 0.0;
+        for (long int jc = 0; jc < nComp; ++jc) {
+          double site_sum = 0.0;
+          for (long int m = 0; m < nMoi; ++m) {
+            const double nu = aMoiSN[(jc * nSub + s) * nMoi + m];
+            if (nu > 1.0e-12)
+              site_sum += nu;
+          }
+          M_s = std::max(M_s, site_sum);
+        }
+        if (cnt < 2 || M_s <= 1.0e-12)
+          continue;
+        mns_sub[static_cast<size_t>(s)] = M_s;
+        int n_act_m = 0;
+        for (long int m = 0; m < nMoi; ++m) {
+          double num = 0.0;
+          for (long int jc = 0; jc < nComp; ++jc) {
+            const double nu = aMoiSN[(jc * nSub + s) * nMoi + m];
+            if (nu > 1.0e-12 && pm.Wx[jb + jc] > 0.0)
+              num += nu * pm.Wx[jb + jc];
+          }
+          const double y = std::clamp(num / M_s, 0.0, 1.0);
+          y_sm[static_cast<size_t>(s * nMoi + m)] = y;
+          if (y > 1.0e-18)
+            n_act_m++;
+        }
+        if (n_act_m >= 2) {
+          for (long int m = 0; m < nMoi; ++m) {
+            const double y = y_sm[static_cast<size_t>(s * nMoi + m)];
+            if (y > 1.0e-18)
+              max_g_sub = std::max(max_g_sub, M_s * (1.0 - y));
+          }
+        }
+      }
+      double max_g_phase = max_g_sub;
+      for (long int jc = 0; jc < nComp; ++jc) {
+        if (pm.Wx[jb + jc] <= 1.0e-16)
+          continue;
+        double g_j = 0.0;
+        for (long int s = 0; s < nSub; ++s) {
+          const double M_s = mns_sub[static_cast<size_t>(s)];
+          if (M_s <= 1.0e-12)
+            continue;
+          for (long int m = 0; m < nMoi; ++m) {
+            const double nu = aMoiSN[(jc * nSub + s) * nMoi + m];
+            const double y = y_sm[static_cast<size_t>(s * nMoi + m)];
+            if (nu > 1.0e-12 && y > 1.0e-32) {
+              const double f =
+                  std::clamp((nu * pm.Wx[jb + jc]) / (M_s * y), 0.0, 1.0);
+              g_j += nu * f * (1.0 - y);
+            }
+          }
+        }
+        max_g_phase = std::max(max_g_phase, g_j);
+      }
+      // Account for non-ideal excess-energy curvature (Berman/CEF/MBW) so strong
+      // reciprocal/ternary |W|/RT terms damp Picard activity-coefficient cycling
+      // even when each sublattice has M_s <= 1 (e.g. CASH+).
+      if (pm.sMod && pm.PMc && pm.RT > 0.0 && nPar > 0 && nPcoef > 0) {
+        const char mod_type = pm.sMod[k][SPHAS_TYP];
+        const double *aPMc = pm.PMc + jpb;
+        double max_w_rt = 0.0;
+        if (mod_type == SM_BERMAN) {
+          for (long int ip = 0; ip < nPar; ++ip) {
+            const double *c = aPMc + ip * nPcoef;
+            double Wpt = c[0];
+            if (nPcoef >= 2)
+              Wpt -= c[1] * pm.Tc;
+            if (nPcoef >= 3)
+              Wpt += c[2] * pm.P;
+            max_w_rt = std::max(max_w_rt, std::abs(Wpt) / pm.RT);
+          }
+        } else if (mod_type == SM_CEF || mod_type == SM_MBW) {
+          for (long int ip = 0; ip < nPar; ++ip) {
+            const double *c = aPMc + ip * nPcoef;
+            double Wpt = c[0];
+            if (nPcoef >= 2)
+              Wpt += c[1] * pm.Tc;
+            if (nPcoef >= 3)
+              Wpt += c[2] * pm.Tc * std::log(std::max(pm.Tc, 1.0));
+            if (nPcoef >= 4)
+              Wpt += c[3] * pm.P;
+            max_w_rt = std::max(max_w_rt, std::abs(Wpt) / pm.RT);
+          }
+        }
+        max_g_phase += 0.5 * max_w_rt;
+      }
+      max_g_sys = std::max(max_g_sys, max_g_phase);
+    }
+    jmb += stride;
+    jb += nComp;
+    jpb += p_stride;
+  }
+  return (max_g_sys <= 1.05) ? 1.0 : std::clamp(1.15 / max_g_sys, 0.08, 0.5);
+}
+
 void TMultiBase::relaxEDLPotentials(long int ka) {
   if (ka < 0 || ka >= pm.FIa || pm.FIa <= 0)
     return;
@@ -522,7 +683,7 @@ double TMultiBase::PhaseSpecificGamma(long int j, long int jb, long int je,
       return 0.;
     double Gamma = pm.Gamma[j];
     double lnGam = 0.0; // Cleanup by DK 5.12.2009
-    if (!essentiallyEqual(Gamma, 1.0) && Gamma > pm.lowPosNum)
+    if (!essentiallyEqual(Gamma, 1.0) && Gamma > 1.0e-305)
       lnGam = log(Gamma);
     switch (pm.DCC[j]) { // Aqueous electrolyte
     case DC_AQ_PROTON:
@@ -723,6 +884,12 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
     SetSmoothingFactor(SmMode);
     // calculating DC concentrations after this IPM iteration
     CalculateConcentrations(pm.X, pm.XF, pm.XFA);
+    sublat_relax_state.omega_sys =
+        (pm.FitVar[4] >= 0.0) ? computeSublatticeSmoothingFactor() : 1.0;
+    if (sublat_relax_state.last_it != pm.IT) {
+      sublat_relax_state.last_it = pm.IT;
+      sublat_relax_state.max_lag = 0.0;
+    }
     // cleaning activity coefficients
     for (j = 0; j < pm.L; j++) {
       pm.lnGam[j] = 0.;
@@ -923,7 +1090,7 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
           pm.Wx[j] = 0.0;      //
         LnGam = pm.lnGmo[j];
         pm.lnGam[j] = LnGam;
-        if (fabs(LnGam) < 84.)
+        if (fabs(LnGam) < 700.)
           pm.Gamma[j] = PhaseSpecificGamma(j, jb, je, k, 0);
         else
           pm.Gamma[j] = 1.0;
@@ -943,7 +1110,7 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
         if (fabs(lnGamG) > 1e-9)
           LnGam += lnGamG;
         pm.lnGmo[j] = LnGam;
-        if (fabs(LnGam) < 84.) // before 26.02.08: < 42.
+        if (fabs(LnGam) < 700.)
           pm.Gamma[j] = PhaseSpecificGamma(j, jb, je, k, 0);
         else
           pm.Gamma[j] = 1.0;

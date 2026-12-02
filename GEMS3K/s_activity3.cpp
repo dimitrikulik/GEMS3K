@@ -145,7 +145,7 @@ double TActivity::PhaseSpecificGamma(long int j, long int jb, long int je,
       return 0.;
     double Gamma = act.Gamma[j];
     double lnGam = 0.0; // Cleanup by DK 5.12.2009
-    if (!essentiallyEqual(Gamma, 1.0) && Gamma > act.lowPosNum)
+    if (!essentiallyEqual(Gamma, 1.0) && Gamma > 1.0e-305)
       lnGam = log(Gamma);
     switch (act.DCC[j]) { // Aqueous electrolyte
     case DC_AQ_PROTON:
@@ -517,7 +517,7 @@ long int TActivity::CalculateActivityCoefficients(long int LinkMode) {
           act.Wx[j] = 0.0;       //
         LnGam = act.lnGmo[j];
         act.lnGam[j] = LnGam;
-        if (fabs(LnGam) < 84.)
+        if (fabs(LnGam) < 700.)
           act.Gamma[j] = PhaseSpecificGamma(j, jb, je, k, 0);
         else
           act.Gamma[j] = 1.0;
@@ -534,7 +534,7 @@ long int TActivity::CalculateActivityCoefficients(long int LinkMode) {
         if (fabs(lnGamG) > 1e-9)
           LnGam += lnGamG;
         act.lnGmo[j] = LnGam;
-        if (fabs(LnGam) < 84.) // before 26.02.08: < 42.
+        if (fabs(LnGam) < 700.)
           act.Gamma[j] = PhaseSpecificGamma(j, jb, je, k, 0);
         else
           act.Gamma[j] = 1.0;
