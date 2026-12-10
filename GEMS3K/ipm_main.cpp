@@ -515,6 +515,21 @@ mEFD: // Mass balance refinement (formerly EnterFeasibleDomain())
         } else {
           CalculateActivityCoefficients(LINK_UX_MODE);
         }
+        CalculateActivityCoefficients(LINK_PP_MODE);
+      }
+      for (long int kk = 0; kk < pm.FI; ++kk) {
+        pm.YF[kk] = pm.XF[kk];
+        if (kk < pm.FIs)
+          pm.YFA[kk] = pm.XFA[kk];
+      }
+      PrimalChemicalPotentials(pm.F, pm.X, pm.XF, pm.XFA);
+      if (pa_p->PC == 1)
+        KarpovsPhaseStabilityCriteria();
+      else if (pa_p->PC >= 2)
+        StabilityIndexes();
+      if (pm.Falps && pm.Falp) {
+        for (long int kk = 0; kk < pm.FI; ++kk)
+          pm.Falps[kk] = pm.Falp[kk];
       }
       break;
     case 5: // Cleaned-up Lagrange multiplier for metastability broken for DC

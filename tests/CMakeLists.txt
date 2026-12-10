@@ -26,6 +26,7 @@ target_compile_definitions(
     PRIVATE
         GEMS3K_GIBBSITE_DATA_DIR="${CMAKE_SOURCE_DIR}/../eil_scms/tests/AluSioMSA/AluSioMSA-Gibbsite-dat"
         GEMS3K_CLAYSORP_DATA_DIR="${CMAKE_SOURCE_DIR}/../eil_scms/tests/ClaySorp/ClaySorp-Mont2tlNi01-dat"
+        GEMS3K_GOETHITE_ADSSBEIL_DATA_DIR="${CMAKE_SOURCE_DIR}/../eil_scms/tests/GoeFerMSA/Goethite-Kersten-dat"
 )
 
 add_test(NAME sorption_api_test COMMAND sorption_api_test)

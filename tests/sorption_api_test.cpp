@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -495,12 +497,22 @@ public:
 };
 
 struct TestMultiAccess : public TMultiBase {
+  using TMultiBase::CalculateActivityCoefficients;
+  using TMultiBase::CalculateConcentrations;
   using TMultiBase::compute_bsm;
   using TMultiBase::compute_cd_music;
   using TMultiBase::compute_flm;
   using TMultiBase::compute_tce;
   using TMultiBase::compute_tlm;
+  using TMultiBase::IS_EtaCalc;
+  using TMultiBase::KarpovsPhaseStabilityCriteria;
   using TMultiBase::OptimizeStepSize;
+  using TMultiBase::PrimalChemicalPotentials;
+  using TMultiBase::resetEDLPotentialState;
+  using TMultiBase::resetSACTRelaxState;
+  using TMultiBase::resetSublatRelaxState;
+  using TMultiBase::StabilityIndexes;
+  using TMultiBase::TotalPhasesAmounts;
 };
 
 void check_roundtrip_state(const TNode &actual, const TNode &expected,
@@ -1306,6 +1318,152 @@ void test_zero_nfsp_and_optimize_step_guards() {
             << "checks\n";
 }
 
+void verify_restore_parity_for_lst(
+    const std::filesystem::path &lst_path, const char *ads_phase_name,
+    long int ist_edl, const std::function<void(TestNode &)> &perturb_state2,
+    const std::string &tag) {
+  TestNode node;
+  check_cond(node.GEM_init(lst_path.string().c_str()) == 0,
+             tag + " GEM_init returned 0");
+  const long int ka = node.k2ka(ads_phase_name);
+  check_cond(ka >= 0, tag + " adsorption phase ka >= 0");
+  const long int k_ads = node.ka2k(ka);
+  check_cond(k_ads >= 0, tag + " adsorption phase k >= 0");
+
+  node.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc1 = node.GEM_run(false);
+  check_cond(rc1 == OK_GEM_AIA || rc1 == OK_GEM_SIA,
+             tag + " state 1 GEM_run converged");
+
+  auto *m_ptr = static_cast<TestMultiAccess *>(node.multi_ptr());
+  const MULTI *pm = m_ptr->GetPM();
+  check_near(pm->Falps[k_ads], pm->Falp[k_ads], 1e-12,
+             tag + " post-GEM Falps matches Falp");
+  check_cond(std::fabs(pm->Falp[k_ads]) < 1e-5,
+             tag + " post-GEM sorption phase |logSI| < 1e-5");
+
+  // Save converged State 1 vectors (simulating SysEq record contents)
+  const std::vector<double> b_saved(pm->B, pm->B + pm->N);
+  const std::vector<double> u_saved(pm->U, pm->U + pm->N);
+  const std::vector<double> x_saved(pm->X, pm->X + pm->L);
+  const std::vector<double> lngam_saved(pm->lnGam, pm->lnGam + pm->L);
+  const std::vector<double> cterms_saved(pm->CTerms, pm->CTerms + pm->Ls);
+  const std::vector<double> f0_saved(pm->F0, pm->F0 + pm->L);
+  const std::vector<double> falp_saved(pm->Falp, pm->Falp + pm->FI);
+  const double psiA_saved = node.Get_psi_A(ka, ist_edl);
+  const double psiB_saved = node.Get_psi_B(ka, ist_edl);
+  const double psiC_saved = node.Get_psi_C(ka, ist_edl);
+  const double psiD_saved = node.Get_psi_D(ka, ist_edl);
+  const double psiZ_saved = node.Get_psi_Z(ka, ist_edl);
+
+  // Run State 2 at perturbed composition/pH to populate stale EDL/SACT/F0 state
+  perturb_state2(node);
+  node.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc2 = node.GEM_run(false);
+  check_cond(rc2 == OK_GEM_AIA || rc2 == OK_GEM_SIA,
+             tag + " state 2 GEM_run converged");
+  check_cond(std::fabs(node.Get_psi_A(ka, ist_edl) - psiA_saved) > 1e-2,
+             tag + " state 2 shifted psi_A");
+
+  // Simulate reopening SysEq record 1 on the same MULTI instance (EqstatExpand)
+  MULTI *pm_mut = m_ptr->GetPM();
+  for (long int i = 0; i < pm_mut->N; ++i) {
+    pm_mut->B[i] = b_saved[static_cast<size_t>(i)];
+    pm_mut->U[i] = u_saved[static_cast<size_t>(i)];
+  }
+  for (long int j = 0; j < pm_mut->L; ++j) {
+    pm_mut->X[j] = x_saved[static_cast<size_t>(j)];
+    pm_mut->Y[j] = x_saved[static_cast<size_t>(j)];
+    pm_mut->lnGam[j] = lngam_saved[static_cast<size_t>(j)];
+    pm_mut->lnGmo[j] = lngam_saved[static_cast<size_t>(j)];
+  }
+
+  m_ptr->TotalPhasesAmounts(pm_mut->X, pm_mut->XF, pm_mut->XFA);
+  for (long int kk = 0; kk < pm_mut->FI; ++kk) {
+    pm_mut->YF[kk] = pm_mut->XF[kk];
+    if (kk < pm_mut->FIs)
+      pm_mut->YFA[kk] = pm_mut->XFA[kk];
+  }
+  m_ptr->CalculateConcentrations(pm_mut->X, pm_mut->XF, pm_mut->XFA);
+  if (pm_mut->E && pm_mut->LO)
+    m_ptr->IS_EtaCalc();
+
+  m_ptr->resetEDLPotentialState();
+  m_ptr->resetSACTRelaxState();
+  m_ptr->resetSublatRelaxState();
+  const double saved_fitvar3 = pm_mut->FitVar[3];
+  const double saved_fitvar4 = pm_mut->FitVar[4];
+  pm_mut->FitVar[4] = -1.0;
+  m_ptr->CalculateActivityCoefficients(LINK_TP_MODE);
+  m_ptr->CalculateActivityCoefficients(LINK_UX_MODE);
+  m_ptr->CalculateActivityCoefficients(LINK_PP_MODE);
+  pm_mut->FitVar[3] = saved_fitvar3;
+  pm_mut->FitVar[4] = saved_fitvar4;
+
+  m_ptr->PrimalChemicalPotentials(pm_mut->F, pm_mut->X, pm_mut->XF,
+                                  pm_mut->XFA);
+  if (m_ptr->base_param()->PC == 1)
+    m_ptr->KarpovsPhaseStabilityCriteria();
+  else if (m_ptr->base_param()->PC >= 2)
+    m_ptr->StabilityIndexes();
+
+  check_near(node.Get_psi_A(ka, ist_edl), psiA_saved, 1e-10,
+             tag + " restored psi_A");
+  check_near(node.Get_psi_B(ka, ist_edl), psiB_saved, 1e-10,
+             tag + " restored psi_B");
+  check_near(node.Get_psi_C(ka, ist_edl), psiC_saved, 1e-10,
+             tag + " restored psi_C");
+  check_near(node.Get_psi_D(ka, ist_edl), psiD_saved, 1e-10,
+             tag + " restored psi_D");
+  check_near(node.Get_psi_Z(ka, ist_edl), psiZ_saved, 1e-10,
+             tag + " restored psi_Z");
+
+  for (long int j = 0; j < pm_mut->Ls; ++j) {
+    check_near(pm_mut->CTerms[j], cterms_saved[static_cast<size_t>(j)], 1e-9,
+               tag + " restored CTerms j=" + std::to_string(j));
+  }
+  for (long int j = 0; j < pm_mut->L; ++j) {
+    check_near(pm_mut->F0[j], f0_saved[static_cast<size_t>(j)], 1e-9,
+               tag + " restored F0 j=" + std::to_string(j));
+  }
+  for (long int kk = 0; kk < pm_mut->FI; ++kk) {
+    check_near(pm_mut->Falp[kk], falp_saved[static_cast<size_t>(kk)], 1e-9,
+               tag + " restored Falp k=" + std::to_string(kk));
+  }
+
+  std::cout << "sorption_api_test passed restore parity on " << tag
+            << " (Falp[ads]=" << pm_mut->Falp[k_ads] << ")\n";
+}
+
+void test_syseq_restore_and_falp_parity() {
+  // 1. PH_ADSSBEIL (GoeFerMSA Goethite_2an): shift Na (index 5) so pH shifts markedly
+  const std::filesystem::path goe_lst =
+      std::filesystem::path(GEMS3K_GOETHITE_ADSSBEIL_DATA_DIR) /
+      "GoethitH+-dat.lst";
+  verify_restore_parity_for_lst(
+      goe_lst, "Goethite_2an", 0,
+      [](TestNode &n) { n.pCNode()->bIC[5] = 0.002; },
+      "GoethitH+ (PH_ADSSBEIL)");
+
+  // 2. PH_SORPTION (ClaySorp Mont2tlm, 3TL edge ist=1): add 0.005 mol NaOH
+  //    (charge-neutral perturbation to shift pH and edge psi_A markedly)
+  const std::filesystem::path mont_lst =
+      std::filesystem::path(GEMS3K_CLAYSORP_DATA_DIR) / "Mont2tlNi01-dat.lst";
+  verify_restore_parity_for_lst(
+      mont_lst, "Mont2tlm", 1,
+      [](TestNode &n) {
+        const long int ic_Na = n.IC_name_to_xDB("Na");
+        const long int ic_O = n.IC_name_to_xDB("O");
+        const long int ic_H = n.IC_name_to_xDB("H");
+        check_cond(ic_Na >= 0 && ic_O >= 0 && ic_H >= 0,
+                   "Mont2tlNi01 has Na, O, H ICs");
+        n.pCNode()->bIC[ic_Na] += 0.005;
+        n.pCNode()->bIC[ic_O] += 0.005;
+        n.pCNode()->bIC[ic_H] += 0.005;
+      },
+      "ClaySorp Mont2tlNi01 (PH_SORPTION)");
+}
+
 } // namespace
 
 int main() {
@@ -1315,6 +1473,7 @@ int main() {
     test_distance_resolved_eil();
     test_tce_spillover();
     test_zero_nfsp_and_optimize_step_guards();
+    test_syseq_restore_and_falp_parity();
   } catch (const std::exception &ex) {
     std::cerr << "sorption_api_test FAILED: " << ex.what() << '\n';
     return 1;
