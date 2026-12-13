@@ -705,9 +705,9 @@ void TMultiBase::ScaleSystemToInternal(  double ScFact )
       }
       if ( pm.XFTS )
       {
-          for( long int is=0; is<NSURFSITES; is++ )
+          for( long int k=0; k<pm.FIa; k++ )
               for( j=0; j<MNST; j++ )
-                  pm.XFTS[is][j] *= ScFact;
+                  pm.XFTS[k][j] *= ScFact;
       }
       if ( pm.D )
       {
@@ -802,9 +802,9 @@ void TMultiBase::RescaleSystemFromInternal(  double ScFact )
       }
       if ( pm.XFTS )
       {
-          for( long int is=0; is<NSURFSITES; is++ )
+          for( long int k=0; k<pm.FIa; k++ )
               for( j=0; j<MNST; j++ )
-                  pm.XFTS[is][j] /= ScFact;
+                  pm.XFTS[k][j] /= ScFact;
       }
       if ( pm.D )
       {

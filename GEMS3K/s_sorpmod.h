@@ -142,7 +142,7 @@ struct SurfaceTypeData {
   long int nCDcf_;  // number of CD coefs per DC DMCDC=4 (default 0);
   long int nEIres_; // reserved
 
-  long int NsiteTs_; // Number of surface site types per this surface patch (min
+  long int NsiteTs_; // Number of surface site types per this surface domain (min
                      // 1 max 6), for Donnan 1
                      //   (if 0 then this sorption phase model is ignored)
   long int nISTcf_;  // number of isotherm coeffs per site (default 1)
@@ -250,7 +250,7 @@ struct SurfaceTypeData {
                // [NSpec_] read-only
 };
 
-class TSurfaceTypeMod { // Treatment of surface tile (patch) or Donnan volume
+class TSurfaceTypeMod { // Treatment of surface tile (domain) or Donnan volume
                         // phases in
                         // sorption models
 protected:
@@ -270,7 +270,7 @@ protected:
   long int nCDcf;  // number of CD coefs per DC (default 0);
   long int nEIres; // reserved
 
-  long int NsiteTs; // Number of surface site types per surface patch type (min
+  long int NsiteTs; // Number of surface site types per surface domain type (min
                     // 1 max 6), for Donnan 1
                     //   (if 0 then this sorption phase model is ignored)
   long int nISTcf;  // number of isotherm coeffs per site (default 1)
@@ -422,7 +422,7 @@ struct SorptionPhaseData {
 
   long int NSpec_; // Total number of species assigned to this sorption phase
 
-  long int NsuTs_; // Number of surface types (patches) in this sorption phase
+  long int NsuTs_; // Number of surface types (domains) in this sorption phase
                    // (min 1 max 4)
                    //   (if 0 then this sorption phase model is ignored)
 
@@ -471,7 +471,7 @@ protected:
 
   long int NSpec; // Total number of species assigned to this sorption phase
 
-  long int NsuTs; // Number of surface types (patches) in this sorption phase
+  long int NsuTs; // Number of surface types (domains) in this sorption phase
                   // (min 1 max 4)
                   //   (if 0 then this sorption phase model is ignored)
 
@@ -555,9 +555,6 @@ protected:
       Xh0; // Mean thickness h0 for cylindrical or 0 for spherical particles, nm
            // (reserved)
 
-  //        TSurfPatchMod* patchMod[]; // Pointer to array of TSurfPatch
-  //        instances - size NsurT
-
   // internal functions
   void alloc_internal();
   void free_internal();
@@ -585,7 +582,7 @@ public:
   // Calculates SCM surf.plane charges and potentials with Coulomb term
   // corrections
   long int EILCorrMod();
-  // All these functions apply to one surface type (patch) as the whole instance
+  // All these functions apply to one surface type (domain) as the whole instance
   // of TSorpMod base class does
 
   // Calculates activity coefficients due to mixing between surface species as

@@ -73,14 +73,14 @@ std::vector<io_formats::outField> MULTI_static_fields = { // 8
      "sorption phases )"},
     {"FIat", 0, 0, 0,
      "# FIat: Maximum number of surface types per adsorption phase (if FIa > "
-     "0, set FIat = 6)"}};
+     "0, set FIat = 4)"}};
 
 std::vector<io_formats::outField> MULTI_dynamic_fields = { // 83 (SCM
                                                            // Modernization)
     // write/read dynamic (array) data to/from the text-format IPM file
     {"sMod", 1, 0, 0,
-     "# sMod: Codes for TSolMod built-in  models of mixing in multicomponent "
-     "phases [nPS*8]"},
+     "# sMod: Codes for TSolMod built-in models of mixing in multicomponent "
+     "phases [nPS*8] ([7]: sorption per-phase z_eff/Grahame mode {N,4,3,2,1,C,G})"},
     {"LsMod", 1, 0, 0,
      "\n# LsMod: Dimensions of TSolMod <IPxPH> and <PMc> data arrays [nPS*3]. "
      "In each row (for phase):"
@@ -133,45 +133,46 @@ std::vector<io_formats::outField> MULTI_dynamic_fields = { // 83 (SCM
      "\n# YOF: Surface free energy parameter for phases in J/g (to accomodate "
      "for variable phase composition)  [nPH]"},
     {"Nfsp", 0, 0, 0,
-     "\n# Nfsp: Fractions of the sorbent specific surface area allocated to "
-     "surface types [nPS*6]"},
+     "\n# Nfsp: Surface site type parameters: [0] site density (1/nm2); "
+     "[1] site capacity (mol/kg); [2] surface type index (0..3); [3] "
+     "reserved [FIa*8*4]"},
     {"MASDT", 0, 0, 0,
-     "\n# MASDT: Total maximum site  density per surface type, mkmol/g "
-     "[nPS*6]"},
+     "\n# MASDT: Surface type parameters: [0] area fraction; [1] Tournassat "
+     "A1; [2] Tournassat A2; [3] Tournassat A3 [FIa*4*4]"},
     {"C1", 0, 0, 0,
-     "\n# C1: Inner capacitance density parameter C1, F/m2 [nPS*6]"},
+     "\n# C1: Inner capacitance density parameter C1, F/m2 [FIa*4]"},
     {"C2", 0, 0, 0,
-     "\n# C2: Outer capacitance density parameter C2, F/m2 [nPS*6]"},
+     "\n# C2: Outer capacitance density parameter C2, F/m2 [FIa*4]"},
     {"C3", 0, 0, 0,
-     "\n# C3: Third capacitance density parameter C3, F/m2 [nPS*6]"},
+     "\n# C3: Third capacitance density parameter C3 (4LM), F/m2 [FIa*4]"},
     // SCM Modernization: CZ and CD entries for electrostatic slip plane and
     // diffuse layer capacitance
     {"CZ", 0, 0, 0,
-     "\n# CZ: Location of slip plane for zeta potential, nm [nPS*6]"},
+     "\n# CZ: Slip-plane location factor f_zeta (fraction of Debye length) for "
+     "zeta potential [FIa*4]"},
     {"CD", 0, 0, 0,
-     "\n# CD: Effective capacitance density of diffuse layer, F/m2 [nPS*6]"},
+     "\n# CD: Effective capacitance density of diffuse layer, F/m2 [FIa*4]"},
     {"XfIEC", 0, 0, 0,
      "\n# XfIEC: Density of permanent surface type charge (1/nm2) and IEC "
-     "(eq/kg) for each surface type on sorption phases [nPS*6*2]"},
+     "(eq/kg) for each surface type on sorption phases [FIa*4*2]"},
     {"SATC", 0, 0, 0,
      "\n# SATC: Setup of surface sites and species (will be applied separately "
      "within each sorption phase) [Lads*4]"
-     "\n# [0] surface type; [1] sorbent end member; [2] surface site in surf. "
-     "type; [3] farthest surface EDL plane"},
+     "\n# [0] surface type (0..3); [1] sorbent end member (-1 whole "
+     "sorbent); [2] surface site index (0..7); [3] farthest occupied EIL "
+     "plane (0..2)"},
     {"MASDJ", 0, 0, 0,
      "\n# MASDJ: Parameters of surface species in surface complexation models "
-     "[Lads*6]"
-     "\n# [0] max site density mmol/g; [1] species charge allocated to 0 plane;"
-     "\n# [2] species charge allocated to beta -or third plane; [3] Frumkin "
-     "isotherm interaction parameter;"
-     "\n# [4] denticity or coordination number CN; [5] reserved isoterm "
-     "parameter"},
+     "[Lads*4]"
+     "\n# [0] complete coverage density (1/nm2); [1] SACT isotherm param 1 "
+     "(Frumkin alpha); [2] SACT isotherm param 2 (QCA/BET/Pivovarov); [3] "
+     "SACT isotherm param 3"},
     {"SCMC", 0, 0, 0,
-     "\n# SCMC: Classifier of built-in electrostatic models applied to surface "
-     "types in sorption phases [nPS*6*2]"},
+     "\n# SCMC: Classifier of built-in EIL ([0]: {4 3 T S D C E U N}) and "
+     "SACT ([1]) models applied to surface types [FIa*4*2]"},
     {"SACT", 0, 0, 0,
      "\n# SACT: Classifier of applied SACT equations (isotherm corrections) "
-     "[Lads]"},
+     "{ L C M Q 1 2 3 4 F R P f B W I } [Lads]"},
     {"DCads", 0, 0, 0,
      "\n# DCads: Classifier of DCs involved in sorption phases [Lads]"},
     // static: GEM IPM v3 numerical tolerances
@@ -310,7 +311,7 @@ std::vector<io_formats::outField> MULTI_dynamic_fields = { // 83 (SCM
      "# LsKin: number of parallel reactions; of species in activity products; "
      "of parameter coeffs in parallel reaction;\n"
      "# of parameters per species; parameter coefficients in As correction; of "
-     "(separately considered) crystal faces or surface patches ( 1 to 4 ) "
+     "(separately considered) crystal faces or surface domains ( 1 to 4 ) "
      "[Fi][6]"},
     {"LsUpt", 0, 0, 0,
      "# LsUpt: number of uptake kinetics model parameters (coefficients) "
@@ -630,8 +631,9 @@ void TMultiBase::to_text_file_gemipm(TIO &out_format, bool addMui,
     prar.writeArray(f_LsISmo, pm.LsISmo, pm.FIs * 4, 4L, _comment, brief_mode);
     if (xSMdSum) {
       if (_comment)
-        prar.writeComment(_comment, "\n# XSMD:  denticity of surface species "
-                                    "per surface site (site allocation) ");
+        prar.writeComment(_comment,
+                          "\n# XSMD:  Denticity of surface species per surface "
+                          "site (site allocation) [Lads*8]");
       prar.writeArray("XSMD", (long int *)pm.XSMD, xSMdSum);
     }
     if (IsoPcSum) {
@@ -663,8 +665,10 @@ void TMultiBase::to_text_file_gemipm(TIO &out_format, bool addMui,
     }
     if (mCDcSum) {
       if (_comment)
-        prar.writeComment(_comment, "\n# mCDc:  new: Array of charges of a "
-                                    "surface species allocated to EDL planes");
+        prar.writeComment(_comment,
+                          "\n# mCDc:  Charges of surface species allocated to "
+                          "EIL planes [Lads*4]: [0] A(0); [1] B(1); [2] C(2); "
+                          "[3] balance");
       prar.writeArray("mCDc", (double *)pm.mCDc, mCDcSum);
     }
     // TKinMet stuff

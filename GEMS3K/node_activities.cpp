@@ -297,7 +297,7 @@ void TNode::InitCopyActivities(DATACH *csd, MULTI *mp, DATABR *cnd) {
                          // LsESmo[k][0]*LsESmo[k][1]
   ap->mCDc = mp->mCDc; //< new: Collected CD EIL model coefficients per DC k ->
                        //+= L1[k]*LsESmo[k][2]
-  ap->MASDT = mp->MASDT; //< SCM Modernization: Area fraction and patch isotherm
+  ap->MASDT = mp->MASDT; //< SCM Modernization: Area fraction and domain isotherm
                          //parameters [FIs][MNST][NMSDT]
   ap->MASDJ = mp->MASDJ; //< Parameters of surface species in surface
                          //complexation models [Lads][DNFCN]

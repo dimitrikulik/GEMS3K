@@ -189,7 +189,8 @@ void TMultiBase::copyMULTI(const TMultiBase &otherMulti) {
     copyValues((double *)pm.XetaB, (double *)otherPM->XetaB, pm.FIa * MNST);
     copyValues((double *)pm.XetaC, (double *)otherPM->XetaC, pm.FIa * MNST);
     copyValues((double *)pm.XetaD, (double *)otherPM->XetaD, pm.FIa * MNST);
-    copyValues((double *)pm.XFTS, (double *)otherPM->XFTS, NSURFSITES * MNST);
+    if (pm.FIa > 0 && pm.XFTS && otherPM->XFTS)
+      copyValues((double *)pm.XFTS, (double *)otherPM->XFTS, pm.FIa * MNST);
 
     if (pm.Lads > 0) {
       copyValues((long int *)pm.SATX, (long int *)otherPM->SATX, pm.Lads * 4);
@@ -717,12 +718,14 @@ void TMultiBase::multi_realloc(char PAalp, char PSigm) {
       pm.SM3 = 0;
       pm.DCC3 = 0;
     }
-    pm.XFTS = new double[NSURFSITES][MNST];
+    pm.XFTS = (pm.FIa > 0) ? new double[pm.FIa][MNST] : nullptr;
+    for (ii = 0; ii < pm.FIa; ii++)
+      for (jj = 0; jj < MNST; jj++)
+        pm.XFTS[ii][jj] = 0.0;
     pm.D = new double[NSURFSITES][MNST];
     for (ii = 0; ii < NSURFSITES; ii++)
       for (jj = 0; jj < MNST; jj++) {
         pm.D[ii][jj] = 0.0;
-        pm.XFTS[ii][jj] = 0.0;
       }
   } else { // ADSORPTION AND ION EXCHANGE
     pm.SATX = 0;

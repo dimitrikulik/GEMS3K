@@ -54,12 +54,12 @@ typedef struct  /// KINETICS - data structure for computing DC AMRs in phases
     *LsKin,  ///< new: number of parallel reactions nPRk[k]; number of species in activity products nSkr[k];
              /// number of parameter coeffs in parallel reaction term nrpC[k]; number of parameters
              /// per species in activity products naptC[k]; nAscC number of parameter coefficients in As correction;
-             /// nFaces[k] number of (separately considered) crystal faces or surface patches ( 1 to 4 ) [nPH][6]
+             /// nFaces[k] number of (separately considered) crystal faces or surface domains ( 1 to 4 ) [nPH][6]
     *LsUpt,  ///< new: number of uptake kinetics model parameters (coefficients) numpC[k]; reserved [nPS][2]
 
     *xSKrC,  ///< new: Collected array of aq/gas/sorption species indexes used in activity products (-> += LsKin[k][1])
     (*ocPRkC)[2], ///< new: Collected array of operation codes for kinetic parallel reaction terms (-> += LsKin[k][0])
-                  /// and indexes of faces (surface patches)
+                  /// and indexes of faces (surface domains)
     *xICuC;  ///< new: Collected array of IC species indexes used in partition (fractionation) coefficients  ->L1[k]   TBD
     double
     *feSArC, ///< new: Collected array of fractions of surface area related to parallel reactions k-> += LsKin[k][0]

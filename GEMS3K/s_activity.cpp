@@ -373,110 +373,24 @@ double TActivity::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
       act.CTerms[j] = -30.0;
 
     F0 += act.CTerms[j];
+    if (act.lnSAC) // W-07: store Coulomb term in lnSAC[][3] (matches ipm_chemical.cpp)
+      act.lnSAC[ja][3] = act.CTerms[j];
 
     if (act.PHC[k] == PH_SORPTION ||
         act.PHC[k] == PH_POLYEL) { // only sorption phases w/o site balances
       if (/*Mk > 1e-9 &&*/ jc < 0) // Mk is carrier molar mass in g/mkmol
-      { // Correction for standard density, surface area and surface type
-        // fraction  - so far whole sorbent only (jc == -1)
-        FactSur = act.FWGTS[k] / act.XFA[k] * act.Aalp[k] * act.DNS * 1.66054 /
-                  1e6; //  moles/moles
-        // FactSur = Mk * (pm.Aalp[k]) * pa_p->DNS * 1.66054;
+      { // W-01: include surface-domain area fraction
+        // act.MASDT[ka][ist][MSDT_FSUTSA] into FactSur; FactSurT log term unused
+        const double f_area_st =
+            (act.MASDT && ka >= 0 && ka < act.FIa && ist >= 0 && ist < MNST)
+                ? act.MASDT[ka][ist][MSDT_FSUTSA]
+                : 1.0;
+        FactSur = act.FWGTS[k] / act.XFA[k] * act.Aalp[k] * f_area_st *
+                  act.DNS * 1.66054 / 1e6; //  moles/moles
         // FactSur is adsorbed amount at st. surf. density per mole of sorbent
-        // SCM Modernization: MASDT[k][ist][MSDT_FSUTSA] is reactive area
-        // fraction of surface type ist
-        // FactSurT = FactSur * (pm.MASDT[ka][ist][MSDT_FSUTSA]);
-        // F0 -= log(Mk*(pm.Nfsp[k][ist])*(pm.Aalp[k])*pa->p.DNS*1.66054);
-        // F0 -= log(FactSurT);
         F0 -= FactSur / (1. + FactSur); // Eq (5.8)
-        // F0 -= (pm.Aalp[k])*Mk*pa->p.DNS*1.66054 /
-        // ( 1.0 + (pm.Aalp[k])*Mk*pa->p.DNS*1.66054 );
       }
     }
-    /*
-          // get ist - index of surface type and isp - index of surface plane
-    / *!!!!!* /  ist = act.SATC[ja][XL_ST];  // / MSPN;
-    / *!!!!!* /  isp = act.SATC[ja][XL_SP]; // % MSPN;
-            // SCM Modernization: charges from mCDc[ja][0..1]
-            CD0 = act.mCDc ? act.mCDc[ja][0] : 0.0;  // species charge that goes
-    into 0 plane CDb = act.mCDc ? act.mCDc[ja][1] : 0.0;  // species charge that
-    goes into B plane ObS = act.MASDJ[ja][PI_DEN];  // obsolete - the sign for
-    outer-sphere charge if( ObS >= 0.0 ) ObS = 1.0; else ObS = -1.0; psiA =
-    act.XpsiA[k][ist]; psiB = act.XpsiB[k][ist]; Ez = double(act.EZ[j]); if(
-    !isp )  // This is the 0 (A) plane species
-            {
-                if( fabs( CD0 ) > 1e-20 )  // Doubtful...
-                    Ez = CD0;
-                F0 += psiA * Ez * act.FRT;
-            }
-            else  // This is B plane
-            {
-                // SCM Modernization: SCM[k][ist][0] is EIL model code
-                if( act.SCM[k][ist][0] == SC_MTL || act.SCM[k][ist][0] == SC_MXC
-    ) { // Modified TL: Robertson, 1997; also XTLM Kulik 2002 if( fabs( CDb ) >
-    1e-20 )  // Doubtful... Ez = CDb; F0 += psiB * Ez * act.FRT;
-                }
-                if( act.SCM[k][ist][0] == SC_TLM )
-                {
-    // New CD version of TLM  added 25.10.2004
-                   if( fabs( CD0 ) > 1e-20 && fabs( CDb ) > 1e-20 )
-                      F0 += ( psiA*CD0 + psiB*CDb )* act.FRT;
-                 // see also Table 4 in Zachara & Westall, 1999
-                 // Old version:  TLM Hayes & Leckie, 1987 uses the sign
-    indicator at density else { if( ObS < 0 )
-                      {
-                          Ez -= 1.0;
-                          F0 += ( psiA + Ez * psiB )* act.FRT;
-                      }
-                      else
-                      {
-                          Ez += 1.0;
-                          F0 += ( Ez * psiB - psiA )* act.FRT;
-                      }
-                   }
-                }
-                else if( act.SCM[k][ist][0] == SC_BSM || act.SCM[k][ist][0] ==
-    SC_CCM ) { // Basic Stern model, Christl & Kretzschmar, 1999
-                // New CD version of TLM  added 25.10.2004
-                   if( fabs( CD0 ) > 1e-20 && fabs( CDb ) > 1e-20 )
-                      F0 += ( psiA*CD0 + psiB*CDb )* act.FRT;
-                    else {
-                      if( ObS < 0 )
-                      {
-                          Ez -= 1.0;
-                          F0 += ( psiA + Ez * psiB )* act.FRT;
-                      }
-                      else
-                      {
-                          Ez += 1.0;
-                          F0 += ( Ez * psiB - psiA )* act.FRT;
-                      }
-                   }
-                }
-            }
-            if( Mk > 1e-9 )  // Mk is carrier molar mass in g/mkmol
-            {   // Correction for standard density, surface area and surface
-    type fraction FactSur = Mk * (act.Aalp[k]) * pa->p.DNS*1.66054;
-                        // FactSur is adsorbed mole amount at st. surf. density
-    per mole of solid carrier
-                    // SCM Modernization: MASDT[k][ist][MSDT_FSUTSA] is reactive
-    area fraction FactSurT = FactSur * (act.MASDT[k][ist][MSDT_FSUTSA]); if(
-    act.SCM[k][ist][0] == SC_MXC || act.SCM[k][ist][0] == SC_NNE ||
-                        act.SCM[k][ist][0] == SC_IEV )
-                                                    // F0 -= log( Mk *
-    (act.Nfsp[k][ist]) *
-                                                    // (act.Aalp[k]) *
-    pa->p.DNS*1.66054 ); F0 -= log( FactSurT ); else  F0 -= log( FactSurT );
-                                    // F0 -= log( Mk * (act.Nfsp[k][ist]) *
-                                    // (act.Aalp[k]) * pa->p.DNS*1.66054 );
-                F0 -= FactSur / ( 1. + FactSur );
-                                    // F0 -= (act.Aalp[k])*Mk*pa->p.DNS*1.66054
-    /
-                                    // ( 1.0 +
-    (act.Aalp[k])*Mk*pa->p.DNS*1.66054
-    );
-            }
-    */
     break;
   case DC_PEL_CARRIER:
   case DC_SUR_MINAL:           // constant charge of carrier - not completed
@@ -841,7 +755,11 @@ void TActivity::ConvertDCC() {
         DCCW = DC_ASYM_CARRIER;
         break;
       case DC_SUR_GROUP:
-        DCCW = DC_ASYM_SPECIES;
+        // W-08: treat '@' consistently with other surface species in PH_ADSSBEIL
+        if (act.PHC[k] == PH_ADSSBEIL)
+          DCCW = DC_SYMMETRIC;
+        else
+          DCCW = DC_ASYM_SPECIES;
         break;
         // Remapping
       case DC_IESC_A:

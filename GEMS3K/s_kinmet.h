@@ -113,7 +113,7 @@ struct KinMetData {
     long int nrpC_;  /// number of parameter (coefficients) involved in 'parallel reaction' terms (0 or 12 + 3res.)
     long int naptC_; /// number of parameter (coefficients) per species involved in 'activity product' terms (0 or 1)
     long int nAscC_; /// number of parameter coefficients in specific surface area correction equation ( 0 to 5 )
-    long int nFaceC_; /// number of (separately considered) crystal faces or surface patches ( 1 to 4 )
+    long int nFaceC_; /// number of (separately considered) crystal faces or surface domains ( 1 to 4 )
 //    long int numpC_; /// number of uptake model parameter coefficients (per end member)
 //    long int iRes4_;  // reserved
 
@@ -247,7 +247,7 @@ class TKinMet  // Base class for MWR kinetics and metastability models
     long int nrpC;     /// number of parameter (coefficients) involved in 'parallel reaction' terms (0 or 12 + 3res.)
     long int naptC;    /// number of parameter (coefficients) per species involved in 'activity product' terms (0 or 1)
     long int nAscC;    /// number of parameter coefficients in specific surface area correction equation ( 0 to 5 )
-    long int nFaceC;   /// number of (separately considered) crystal faces or surface patches ( 1 to 4 )
+    long int nFaceC;   /// number of (separately considered) crystal faces or surface domains ( 1 to 4 )
 //    long int numpC;   /// number of sorption/uptake model parameter coefficients (per end member)
 //    long int iRes4;   // reserved
     double OmgTol;      /// Tolerance for checking dissolution or precipitation cases (default 1e-6)

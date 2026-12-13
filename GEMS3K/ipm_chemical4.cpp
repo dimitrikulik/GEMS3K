@@ -190,7 +190,7 @@ void TMultiBase::KM_Create( long int jb, long int k, long int kc, long int kp,
     kmd.nrpC_ = pm.LsKin[k*6+2];  /// number of parameter (coefficients) involved in 'parallel reaction' terms (0 or 12)
     kmd.naptC_ = pm.LsKin[k*6+3]; /// number of parameter (coefficients) per species involved in 'activity product' terms (0 or 1)
     kmd.nAscC_ = pm.LsKin[k*6+4]; /// number of parameter coefficients in specific surface area correction equation ( 0 to 5 )
-    kmd.nFaceC_ = pm.LsKin[k*6+5]; /// number of (separately considered) crystal faces or surface patches ( 1 to 4 )
+    kmd.nFaceC_ = pm.LsKin[k*6+5]; /// number of (separately considered) crystal faces or surface domains ( 1 to 4 )
     if( k < pm.FIs )
     {
         PUL = pm.PUL[k];

@@ -150,8 +150,8 @@ typedef struct /// ACTIVITY - data structure for computing DC activities in
                           ///< LsESmo[k][0]*LsESmo[k][1]
       (*mCDc)[DMCDC],     ///< SCM Modernization: Array of charges of surface
                           ///< species assigned to surfce planes[Lads][DMCDC=4]
-      (*MASDT)[MNST][NMSDT], ///< SCM Modernization: Area fraction and patch
-                             ///< isotherm parameters [FIs][MNST=6][NMSDT=4]
+      (*MASDT)[MNST][NMSDT], ///< SCM Modernization: Area fraction and domain
+                             ///< isotherm parameters [FIa][MNST=4][NMSDT=4]
       (*MASDJ)[DNFCN],       ///< Parameters of surface species in surface
                              ///< complexation models [Lads][DNFCN]
       *IsoPc, ///< new: Collected isotherm coefficients per DC k -> +=
@@ -316,12 +316,12 @@ typedef struct /// ACTIVITY - data structure for computing DC activities in
                          ///< [FIs][FIat], tbd
   double (*XdlZ)[MNST];  ///< Effective thickness of 0-slipplane layer, nm
                          ///< [FIs][FIat]
-  double (*XFTS)[MNST]; ///< Total number of moles of surface DC at surface type
-                        ///< [FIs][FIat]
+  double (*XFTS)[MNST]; ///< Total number of moles of surface DC at surface domain
+                        ///< [FIa][FIat]
                         // Tier 2: Surface site types [NSURFSITES=8]
   double (*Nfsp)[NSURFSITES]
                 [NFSIT]; ///< SCM Modernization: Site densities, capacities, and
-                         ///< surfacepatch index [FIa][NSURFSITES=8][NFSIT=4]
+                         ///< surface domain index [FIa][NSURFSITES=8][NFSIT=4]
                          // Old sorption models
   double (*D)[MNST];  ///< Reserved; new work array for calc. surface act.coeff.
   double (*lnSAC)[4]; ///< former lnSAT ln surface activity coeff and Coulomb's
@@ -514,31 +514,44 @@ public:
                                       long int jb, long int je, long int k);
   void CalculateConcentrations(double X[], double XF[], double XFA[]);
   // Added on 18.10.2026 DK  ClaySorEl project
-  void IS_EtaCalc(); // Calculation of surface charge densities on surf. patches
+  void IS_EtaCalc(); // Calculation of surface charge densities on surf. domains
   double virtualSorbentMass(long int jb, long int je, long int N);
   double calc_water_permittivity(double T_kelvin = 298.15,
                                  double P_bar = 1.0) const;
   double calc_debye_length(double I) const;
-  double calc_cap_d_from_sigma_d(double sigma_d, double I) const;
+  double calc_effective_valency(char zeff_mode = ZEFF_AUTO,
+                                double sigma_d = 0.0) const;
+  double calc_stern_thickness_nm(double C, double eps_stern = 10.0) const;
+  double calc_diffuse_exclusion_nm(double psi_d, double debye_m,
+                                   double z_eff = 1.0) const;
+  double calc_cap_d_from_sigma_d(double sigma_d, double I,
+                                 double z_eff = 1.0) const;
   double calc_psi_d_from_sigma_d(double sigma_d, double I, double z_eff) const;
+  void calc_grahame_multiion(double sigma_d, double I, double &psi_d,
+                             double &cap_d,
+                             double z_eff_fallback = 1.0) const;
   double calc_gc_potential_at_distance(double psi_d, double I, double x_dist,
                                        double z_eff = 1.0) const;
   // Individual EIL Model Solvers
   EILModelResult compute_flm(char ModCode, double I, double z_eff, double C1,
                              double C2, double C3, double sig0, double sig1,
-                             double sig2, double x_slip, double debye_m) const;
+                             double sig2, double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_tlm(char ModCode, double I, double z_eff, double C1,
                              double C2, double sig0, double sig1, double sig2,
-                             double x_slip, double debye_m) const;
+                             double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_cd_music(char ModCode, double I, double z_eff,
                                   double C1, double C2, double sig0,
                                   double sig1, double sig2, double x_slip,
-                                  double debye_m) const;
+                                  double debye_m,
+                                  char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_bsm(char ModCode, double I, double z_eff, double C1,
-                             double sig0, double sig2, double x_slip,
-                             double debye_m) const;
+                             double sig0, double sig1, double sig2,
+                             double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_ddl(char ModCode, double I, double z_eff, double sig0,
-                             double x_slip) const;
+                             double x_slip, char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_ccm(char ModCode, double C1, double sig0) const;
   EILModelResult compute_nem(char ModCode, double sig0) const;
   EILModelResult compute_tce(char ModCode, double I, double z_eff, double C1,

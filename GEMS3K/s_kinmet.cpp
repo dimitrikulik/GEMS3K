@@ -283,7 +283,7 @@ TKinMet::init_arPRt()
             arPRt[xj].xPR = xj;   /// index of this parallel reaction
             arPRt[xj].nSa = nSkr; /// number of species involved in parallel reactions
             arPRt[xj].ocPRk[0] = arocPRk[xj][0]; /// operation code for this kinetic parallel reaction affinity term
-            arPRt[xj].ocPRk[1] = arocPRk[xj][1]; /// index of particle face (surface patch)
+            arPRt[xj].ocPRk[1] = arocPRk[xj][1]; /// index of particle face (surface domain)
             arPRt[xj].xSKr = arxSKr;
             arPRt[xj].feSAr = arfeSAr[xj];
             arPRt[xj].rpCon = arrpCon[xj];

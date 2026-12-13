@@ -31,7 +31,7 @@
 
 const char S_OFF = '-', S_ON = '+', S_REM = '*', A_NUL = '?';
 
-const long int MNST = 4, // fixed number of surface types (patches)
+const long int MNST = 4, // fixed number of surface types (domains)
     DMCDC = 4, // new number of columns in mCDc (DC EIL plane charges) table
     DNFCN = 4, // number of columns in MASDJ table
     MNCAS = 4, // number of columns in SATC table
@@ -259,7 +259,7 @@ typedef enum { // Classifications of DC
   DC_SCP_CONDEN = 'O' // DC forming a single-component phase
 } DC_CLASSES;
 
-#define SORPTION_DC "0246813579ABXYZPQ@"
+#define SORPTION_DC "0246813579ABUXYZPQR@"
 
 // This code defines standard state and reference scale of concentrations
 // for components of this phase. It is used by many subroutines
@@ -287,8 +287,8 @@ enum PH_CLASSES {  // Possible values
 };
 
 enum sorption_control {
-  // EDL interface models - separate for site(patch) types in v. 3.1
-  // to be set in ph->SCMC list for each surface type
+  // EDL interface models - separate for surface domain types in v. 3.1
+  // to be set in ph->SCMC list for each surface type (domain)
   SC_NEM = 'N', // Non-electrostatic model, charge densities on zero plane
                 // calculated, but potentials and Coulomb terms are neglected
   // Main EIL models (revision 2026, cf. [Hiemstra & Lutzenkirchen 2025])
@@ -375,10 +375,10 @@ enum sorption_control {
   CSI_6,
   CSI_7, // surface site index
 
-  // New: Column index in SCMC array (rows for surface types/patches)
+  // New: Column index in SCMC array (rows for surface types/domains)
   SCMC_EILM_CODE = 0,
   SCMC_SACT_CODE = 1,
-  // New: Column index in MASDT array (rows for surface types/patches)
+  // New: Column index in MASDT array (rows for surface types/domains)
   MSDT_FSUTSA = 0, // Fraction of this surface type rel. to sorbent surface area
   MSDT_TCE_PA1 = 1, // Tournassat parameter A1 for clay edge
   MSDT_TCE_PA2 = 2, // Tournassat parameter A2 for clay edge
@@ -420,6 +420,18 @@ enum sorption_control {
   PI_P1 = 1,  // SACT isotherm parameter 1 (Frumkin interaction alpha)
   PI_P2 = 2,  // SACT isotherm parameter 2 (q in QCA/BET/Pivovarov)
   PI_P3 = 3   // SACT isotherm parameter 3 (b in BET or S in Pivovarov)
+};
+
+// W-17: Selectable effective electrolyte valency (z_eff) / Grahame EDL solver mode
+// Stored in TPhase::kin_t[1] -> pm.sMod[k][7] for backward-compatible DB schema
+enum ZEFF_MODES {
+  ZEFF_AUTO = 'N',    // Unset / default: 4th-moment RMS z_eff^(4)
+  ZEFF_POW4 = '4',    // Quartic RMS: sqrt(sum(m_i*z_i^4) / (2*I))
+  ZEFF_POW3 = '3',    // Cubic I-weighted: sum(m_i*|z_i|^3) / (2*I)
+  ZEFF_POW2 = '2',    // Charge-weighted: (2*I) / sum(m_i*|z_i|)
+  ZEFF_FIX1 = '1',    // Fixed symmetric 1:1 baseline (z_eff = 1.0)
+  ZEFF_CNTR = 'C',    // Counterion-selective z_eff^(ct) by sign(sigma_d)
+  ZEFF_GRAHAME = 'G'  // Exact multi-ion asymmetric Grahame Poisson-Boltzmann solver
 };
 
 enum ph_kinmet_controls { /// TKinMet: codes to control kinetic rate models

@@ -721,10 +721,11 @@ void TActivity::IS_EtaCalc() {
           } else {
             // capacity in eq/kg not given, trying to get the moles of perm
             // charge from density in 1/nm2, mass and SSA
+            // W-02: convert (1/nm2)*g*(m2/g) into mol via 1/(1e-6 * N_A) = 1.660539e-6
             if (fabs(act.XfIEC[ka][ist][FSIT_S_DENSITY]) > act.DHBM)
               etaA += act.XfIEC[ka][ist][FSIT_S_DENSITY] * act.FWGTS[k] *
-                      act.Aalp[k] * 1e-18 *
-                      act.MASDT[ka][ist][MSDT_FSUTSA]; // fraction of this stype
+                      act.Aalp[k] * 1.660539e-6 *
+                      act.MASDT[ka][ist][MSDT_FSUTSA]; // fraction of this domain
           }
           act.XetaA[ka][ist] += etaA; // Add moles of permanent charge to
                                       // A-plane on electrostatic surface type
@@ -822,6 +823,24 @@ void TActivity::IS_EtaCalc() {
 ///    that some extreme values were reached for charge densities or
 ///    electric potentials (for detecting bad PIA), 0 otherwise
 //
+namespace {
+double calc_tce_spillover_A3(const double par[], double I) {
+  const bool par_uninit =
+      (!par || (par[MSDT_TCE_PA1] <= 0.0 && par[MSDT_TCE_PA2] <= 0.0));
+  const double a3 =
+      par_uninit ? ((par && par[MSDT_TCE_PA3] != 0.0 &&
+                     std::isfinite(par[MSDT_TCE_PA3]))
+                        ? par[MSDT_TCE_PA3]
+                        : -0.02)
+                 : ((par && std::isfinite(par[MSDT_TCE_PA3]))
+                        ? par[MSDT_TCE_PA3]
+                        : 0.0);
+  const double I_clamped = std::clamp(I, 1.0e-6, 10.0);
+  const double neg_log10_I = std::max(0.0, -std::log10(I_clamped));
+  return a3 * std::pow(neg_log10_I, 1.60);
+}
+} // namespace
+
 long int TActivity::GouyChapman(long int, long int, long int k) {
   long int ka, ist, status = 0;
   double sigA = 0., sigB = 0., sigC = 0., sigD = 0., sigmaD = 0., debye_m,
@@ -889,18 +908,29 @@ long int TActivity::GouyChapman(long int, long int, long int k) {
     } else
       SigmD[ist] = sigD;
 
+    // W-17: per-phase effective valency mode stored in act.sMod[k][7] (TPhase::kin_t[1])
+    const char zeff_mode =
+        (act.sMod && act.sMod[k][7] != '\0') ? act.sMod[k][7] : ZEFF_AUTO;
+    const char eil_code = act.SCMC[ka][ist][SCMC_EILM_CODE];
     F2RT = act.FRT / 2.;
     I = act.IC;
-    Zeff = act.Zeff;
+    const double tce_a3_bias =
+        (eil_code == SC_TCE) ? calc_tce_spillover_A3(act.MASDT[ka][ist], I)
+                             : 0.0;
+    const double sigma_d_guess =
+        (eil_code == SC_DDL || eil_code == SC_CCM)
+            ? (-SigmA[ist])
+            : -(SigmA[ist] + SigmB[ist] + SigmC[ist] + tce_a3_bias);
+    Zeff = calc_effective_valency(zeff_mode, sigma_d_guess);
     rhoW = act.denW[0];
     epsW = act.epsW[0];
     // Calculation of Debye length in metres
     debye_m = calc_debye_length(I);
     x_slip =
-        act.XcapZ[ka][ist] * debye_m; // spli plane shift factor f * debye_m
+        act.XcapZ[ka][ist] * debye_m; // slip plane shift factor f * debye_m
 
-    // Calculating EIL models for this surface type (patch)
-    switch (act.SCMC[ka][ist][SCMC_EILM_CODE]) {
+    // Calculating EIL models for this surface type (domain)
+    switch (eil_code) {
     case SC_NEM: // Non-electrostatic, charge densities on zero plane
       // calculated, but potentials and Coulomb terms are zeros
       emr = compute_nem(SC_NEM, SigmA[ist]);
@@ -908,26 +938,27 @@ long int TActivity::GouyChapman(long int, long int, long int k) {
     case SC_4LM: // Four-layer model
       emr = compute_flm(SC_4LM, I, Zeff, act.XcapA[ka][ist], act.XcapB[ka][ist],
                         act.XcapC[ka][ist], SigmA[ist], SigmB[ist], SigmC[ist],
-                        x_slip, debye_m);
+                        x_slip, debye_m, zeff_mode);
       break;
     case SC_3LM: // Three-layer EIL model for CD-MUSIC (classic + distance-resolved)
       emr = compute_cd_music(SC_3LM, I, Zeff, act.XcapA[ka][ist],
                              act.XcapB[ka][ist], SigmA[ist], SigmB[ist],
-                             SigmC[ist], x_slip, debye_m);
+                             SigmC[ist], x_slip, debye_m, zeff_mode);
       break;
     case SC_TLM: // Triple-layer model
       emr = compute_tlm(SC_TLM, I, Zeff, act.XcapA[ka][ist], act.XcapB[ka][ist],
-                        SigmA[ist], SigmB[ist], SigmC[ist], x_slip, debye_m);
+                        SigmA[ist], SigmB[ist], SigmC[ist], x_slip, debye_m,
+                        zeff_mode);
       break;
-    case SC_BSM: // Basic Stern model (2-plane: 0-plane + d-plane via SigmC)
+    case SC_BSM: // Basic Stern model (W-04: passes SigmB[ist], maps B & C to psi_d)
       emr = compute_bsm(SC_BSM, I, Zeff, act.XcapA[ka][ist], SigmA[ist],
-                        SigmC[ist], x_slip, debye_m);
+                        SigmB[ist], SigmC[ist], x_slip, debye_m, zeff_mode);
       break;
     case SC_CCM: // Constant-capacitance model
       emr = compute_ccm(SC_CCM, act.XcapA[ka][ist], SigmA[ist]);
       break;
     case SC_DDL: // Double-layer model
-      emr = compute_ddl(SC_DDL, I, Zeff, SigmA[ist], x_slip);
+      emr = compute_ddl(SC_DDL, I, Zeff, SigmA[ist], x_slip, zeff_mode);
       break;
     case SC_TCE: // Tournassat 2013, 2016 clay edge potential model with charge
                  // spillover + TLM/3LM/BSM
@@ -966,18 +997,20 @@ long int TActivity::GouyChapman(long int, long int, long int k) {
     act.XpsiZ[ka][ist] = emr.zeta;  // zeta potential
     act.XcapD[ka][ist] = emr.cap_d; // Eff. capacitance density of diffuse layer
     act.XdlA[ka][ist] =
-        emr.sld01; // Thickness of inner Stern layer (0 to 1 plane) nm
+        emr.sld01; // Effective thickness of 0-1 A EIL layer, nm
     act.XdlB[ka][ist] =
-        emr.sld02; // Thickness of outer Stern layer (1 to 2 plane) nm
+        emr.sld02; // Effective thickness of 0-2 B EIL layer, nm
     act.XdlC[ka][ist] =
-        emr.sld0d; // Eff. thickness of Stern layer (0 to 3-plane or d-plane)
+        emr.sld0d; // Effective thickness of 0-d C EIL layer, nm
     act.XdlD[ka][ist] =
         (emr.dlth > 0.0)
             ? emr.dlth
-            : (debye_m * 1e9); // Eff. thickness of diffuse layer (nm)
+            : calc_diffuse_exclusion_nm(emr.psid, debye_m, Zeff); // W-18: d_ex / Debye length (nm)
     if (act.XdlZ)
       act.XdlZ[ka][ist] =
-          x_slip * 1e9; // Effective thickness of 0-slipplane layer, nm
+          (eil_code == SC_NEM || eil_code == SC_CCM)
+              ? emr.sld0d
+              : (emr.sld0d + x_slip * 1.0e9); // W-18: cumulative 0-slipplane thickness, nm
   } // ist   end of loop over surface types
 
   return status;
@@ -1018,25 +1051,103 @@ double TActivity::calc_debye_length(double I) const {
   return debye_m;
 }
 
+// Calculates effective electrolyte valency z_eff according to act.sMod[k][7]
+double TActivity::calc_effective_valency(char zeff_mode, double sigma_d) const {
+  if (zeff_mode == ZEFF_FIX1)
+    return 1.0;
+  if (act.PHC[0] != PH_AQUEL || act.L1[0] <= 0 || !act.Y_m || !act.EZ ||
+      !act.DCC) {
+    return (std::isfinite(act.Zeff) && act.Zeff >= 1.0) ? act.Zeff : 1.0;
+  }
+  double sum_mz2 = 0.0, sum_mz4 = 0.0, sum_mz3 = 0.0, sum_mz1 = 0.0;
+  double sum_ct_z2 = 0.0, sum_ct_z1 = 0.0;
+  const int sig_sign = (sigma_d > 1e-12) ? 1 : ((sigma_d < -1e-12) ? -1 : 0);
+  for (long int j = 0; j < act.L1[0]; ++j) {
+    if (act.DCC[j] != DC_AQ_PROTON && act.DCC[j] != DC_AQ_SPECIES)
+      continue;
+    const double m = act.Y_m[j];
+    const double z = act.EZ[j];
+    const double az = std::fabs(z);
+    if (!std::isfinite(m) || m <= 0.0 || az < 1e-6)
+      continue;
+    const double z2 = z * z;
+    sum_mz1 += m * az;
+    sum_mz2 += m * z2;
+    sum_mz3 += m * z2 * az;
+    sum_mz4 += m * z2 * z2;
+    if (sig_sign != 0 &&
+        ((z > 0.0 && sig_sign > 0) || (z < 0.0 && sig_sign < 0))) {
+      sum_ct_z1 += m * az;
+      sum_ct_z2 += m * z2;
+    }
+  }
+  if (sum_mz2 <= 1e-18)
+    return (std::isfinite(act.Zeff) && act.Zeff >= 1.0) ? act.Zeff : 1.0;
+
+  double ze = 1.0;
+  switch (zeff_mode) {
+  case ZEFF_POW3:
+    ze = sum_mz3 / sum_mz2;
+    break;
+  case ZEFF_POW2:
+    ze = (sum_mz1 > 1e-18) ? (sum_mz2 / sum_mz1) : 1.0;
+    break;
+  case ZEFF_CNTR:
+  case ZEFF_GRAHAME:
+    if (sig_sign != 0 && sum_ct_z1 > 1e-18)
+      ze = sum_ct_z2 / sum_ct_z1;
+    else if (sum_mz1 > 1e-18)
+      ze = sum_mz2 / sum_mz1;
+    break;
+  case ZEFF_POW4:
+  case ZEFF_AUTO:
+  default:
+    ze = std::sqrt(sum_mz4 / sum_mz2);
+    break;
+  }
+  return (std::isfinite(ze) && ze >= 1.0e-3) ? ze : 1.0;
+}
+
+// W-10: Nominal Helmholtz/Stern layer capacitance thickness in nm
+double TActivity::calc_stern_thickness_nm(double C, double eps_stern) const {
+  if (!std::isfinite(C) || C <= 1e-9)
+    return 0.0;
+  constexpr double EPS_0 = 8.8541878128e-12;
+  return (EPS_0 * eps_stern / C) * 1.0e9;
+}
+
+// W-18: Nonlinear Poisson-Boltzmann anion-exclusion diffuse thickness in nm
+double TActivity::calc_diffuse_exclusion_nm(double psi_d, double debye_m,
+                                            double z_eff) const {
+  if (!std::isfinite(debye_m) || debye_m <= 0.0)
+    return 0.0;
+  const double debye_nm = debye_m * 1.0e9;
+  const double ze = (std::isfinite(z_eff) && z_eff > 1.0e-9) ? z_eff : 1.0;
+  const double arg = 0.5 * ze * act.FRT * std::fabs(psi_d);
+  if (arg < 1.0e-6)
+    return debye_nm;
+  return 2.0 * debye_nm * (1.0 - std::exp(-std::min(arg, 50.0)));
+}
+
 // Calculates capacitance density of the diffuse layer from ionic strength I
-//
-double TActivity::calc_cap_d_from_sigma_d(double sigma_d, double I) const {
+// W-06: include z_eff in sqrt(4*A^2*I_m3 + z_eff^2*Sig^2) and use act.denW[0]
+// instead of solution density Rho for consistency with calc_psi_d_from_sigma_d.
+double TActivity::calc_cap_d_from_sigma_d(double sigma_d, double I,
+                                          double z_eff) const {
   double I_m3 = I * 1000.0;
   double EPS_0 = 8.8541878128e-12;
-  double rhoW = act.denW[0];
+  double rhoW = act.denW[0]; // W-06: water density denW[0] instead of solution Rho
   double epsW =
       calc_water_permittivity(act.Tc, act.Pc); // permittivity of water at T,P
   double RT = act.RT;
   double Sig = sigma_d;
-  double A = 1.0;
-  if (I > 1e-7) {
-    double Rho = 1.0;
-    if (act.FVOL[0] > 1e-16)
-      Rho = act.FWGT[0] / act.FVOL[0];
-    A = sqrt(2.0 * EPS_0 * epsW * act.RT * I_m3 * Rho); // or Rho = rhoW ?
-    // Aq solution density Rho included acc. to [Machesky ea., 1999]
+  double ze = (std::isfinite(z_eff) && z_eff > 1e-9) ? z_eff : 1.0;
+  double A = 0.0;
+  if (I > 1e-12) {
+    A = std::sqrt(2.0 * EPS_0 * epsW * RT * rhoW);
   }
-  double Cap_d = act.FRT / 2.0 * sqrt(4. * A * A + Sig * Sig);
+  double Cap_d =
+      act.FRT / 2.0 * std::sqrt(4.0 * A * A * I_m3 + ze * ze * Sig * Sig);
   return Cap_d;
 }
 
@@ -1044,20 +1155,115 @@ double TActivity::calc_cap_d_from_sigma_d(double sigma_d, double I) const {
 // with effective valency z_eff.
 double TActivity::calc_psi_d_from_sigma_d(double sigma_d, double I,
                                           double z_eff) const {
-  double I_m3 = I * 1000.0;
+  double I_m3 = std::max(I, 1e-12) * 1000.0;
   double EPS_0 = 8.8541878128e-12;
   double RT = act.RT;
   double F_RT = act.FRT; // FARADAY / (R_GAS * T);
   double rhoW = act.denW[0];
   double eps_r = calc_water_permittivity(act.Tc, act.Pc);
+  double ze = (std::isfinite(z_eff) && z_eff > 1e-9) ? z_eff : 1.0;
   double gc_coeff = std::sqrt(8.0 * EPS_0 * eps_r * RT * I_m3 * rhoW);
-  double arg = sigma_d / (-gc_coeff);
-  double psiD = (2.0 / (z_eff * F_RT)) * std::asinh(arg);
+  double arg = ze * sigma_d / (-gc_coeff); // W-06: include z_eff in sinh argument
+  double psiD = (2.0 / (ze * F_RT)) * std::asinh(arg);
   // Safety overflow guard for diffuse plane potential
   if (fabs(psiD) > 0.8) {
     psiD = psiD < 0.0 ? -0.8 : 0.8;
   }
   return psiD;
+}
+
+// W-17: Exact multi-ion asymmetric Grahame Poisson-Boltzmann solver ('G' mode)
+void TActivity::calc_grahame_multiion(double sigma_d, double I, double &psi_d,
+                                      double &cap_d,
+                                      double z_eff_fallback) const {
+  const double epsW = calc_water_permittivity(act.Tc, act.Pc);
+  constexpr double EPS_0 = 8.8541878128e-12;
+  const double debye_m = calc_debye_length(std::max(I, 1e-12));
+  const double cap_d_0 = (debye_m > 1e-18) ? (EPS_0 * epsW / debye_m) : 0.0;
+  if (std::fabs(sigma_d) < 1e-8) {
+    cap_d = cap_d_0;
+    psi_d = (cap_d > 1e-12) ? (-sigma_d / cap_d) : 0.0;
+    return;
+  }
+  bool has_ions = false;
+  if (act.PHC[0] == PH_AQUEL && act.L1[0] > 0 && act.Y_m && act.EZ && act.DCC) {
+    for (long int j = 0; j < act.L1[0]; ++j) {
+      if ((act.DCC[j] == DC_AQ_PROTON || act.DCC[j] == DC_AQ_SPECIES) &&
+          act.Y_m[j] > 1e-18 && std::fabs(act.EZ[j]) > 1e-6) {
+        has_ions = true;
+        break;
+      }
+    }
+  }
+  if (!has_ions) {
+    psi_d = calc_psi_d_from_sigma_d(sigma_d, I, z_eff_fallback);
+    cap_d = calc_cap_d_from_sigma_d(sigma_d, I, z_eff_fallback);
+    return;
+  }
+
+  const double rhoW = act.denW[0];
+  const double F_RT = act.FRT;
+  const double K_G = 2000.0 * EPS_0 * epsW * rhoW * act.RT;
+  const double target = std::fabs(sigma_d);
+  const double s_psi = (sigma_d > 0.0) ? -1.0 : 1.0;
+
+  auto eval_phi = [&](double phi, double &f_val, double &cd_val) {
+    double S = 0.0, dS = 0.0;
+    for (long int j = 0; j < act.L1[0]; ++j) {
+      if (act.DCC[j] != DC_AQ_PROTON && act.DCC[j] != DC_AQ_SPECIES)
+        continue;
+      const double m = act.Y_m[j];
+      const double z = act.EZ[j];
+      if (!std::isfinite(m) || m <= 1e-18 || std::fabs(z) < 1e-6)
+        continue;
+      const double alpha = -z * s_psi * F_RT;
+      const double u = std::clamp(alpha * phi, -150.0, 150.0);
+      if (std::fabs(u) < 1e-5) {
+        S += m * u * u * (0.5 + u * (1.0 / 6.0 + u / 24.0));
+        dS += m * alpha * u * (1.0 + u * (0.5 + u / 6.0));
+      } else {
+        const double em1 = std::expm1(u);
+        S += m * (em1 - u);
+        dS += m * alpha * em1;
+      }
+    }
+    if (S <= 1e-30) {
+      f_val = -target;
+      cd_val = cap_d_0;
+      return;
+    }
+    const double sig_mag = std::sqrt(K_G * S);
+    f_val = sig_mag - target;
+    cd_val = (sig_mag > 1e-15) ? ((K_G * dS) / (2.0 * sig_mag)) : cap_d_0;
+  };
+
+  double phi = std::fabs(calc_psi_d_from_sigma_d(sigma_d, I, z_eff_fallback));
+  phi = std::clamp(phi, 1e-9, 0.8);
+  double lo = 0.0, hi = 0.8;
+  double f_val = 0.0, cd_val = cap_d_0;
+  for (int it = 0; it < 40; ++it) {
+    eval_phi(phi, f_val, cd_val);
+    if (f_val < 0.0)
+      lo = std::max(lo, phi);
+    else
+      hi = std::min(hi, phi);
+    if (std::fabs(f_val) <= 1e-12 * std::max(1.0, target))
+      break;
+    double phi_next =
+        (cd_val > 1e-15) ? (phi - f_val / cd_val) : (0.5 * (lo + hi));
+    if (!(phi_next > lo && phi_next < hi) || !std::isfinite(phi_next))
+      phi_next = 0.5 * (lo + hi);
+    if (std::fabs(phi_next - phi) <= 1e-12) {
+      phi = phi_next;
+      eval_phi(phi, f_val, cd_val);
+      break;
+    }
+    phi = phi_next;
+  }
+  phi = std::clamp(phi, 0.0, 0.8);
+  eval_phi(phi, f_val, cd_val);
+  psi_d = s_psi * phi;
+  cap_d = std::max(cd_val, cap_d_0);
 }
 
 // Non-linear Poisson-Boltzmann potential decay through the diffuse layer at a
@@ -1080,19 +1286,28 @@ double TActivity::calc_gc_potential_at_distance(double psi_d, double I,
 EILModelResult TActivity::compute_flm(char ModCode, double I, double z_eff,
                                       double C1, double C2, double C3,
                                       double sig0, double sig1, double sig2,
-                                      double x_slip, double debye_m) const {
+                                      double x_slip, double debye_m,
+                                      char zeff_mode) const {
   double sigma0 = sig0;
   double sigma1 = sig1;
   double sigma2 = sig2;
   double sigmad = -(sigma0 + sigma1 + sigma2);
   double sigmanet = sigma0 + sigma1 + sigma2 + sigmad;
 
-  double cap_d = calc_cap_d_from_sigma_d(sigmad, I);
-  double psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  double cap_d = 0.0, psi_d = 0.0;
+  if (zeff_mode == ZEFF_GRAHAME) {
+    calc_grahame_multiion(sigmad, I, psi_d, cap_d, z_eff);
+  } else {
+    cap_d = calc_cap_d_from_sigma_d(sigmad, I, z_eff);
+    psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  }
   double psi_2 = psi_d + (-(sigmad) / C3);
   double psi_1 = psi_2 + ((sigma0 + sigma1) / C2);
   double psi_0 = psi_1 + (sigma0 / C1);
   double zeta = calc_gc_potential_at_distance(psi_d, I, x_slip, z_eff);
+  const double d01 = calc_stern_thickness_nm(C1);
+  const double d12 = calc_stern_thickness_nm(C2);
+  const double d2d = calc_stern_thickness_nm(C3);
 
   EILModelResult res;
   res.modelcode = ModCode;
@@ -1108,25 +1323,34 @@ EILModelResult TActivity::compute_flm(char ModCode, double I, double z_eff,
   res.psid = psi_d;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld01 = d01;
+  res.sld02 = d01 + d12;
+  res.sld0d = d01 + d12 + d2d;
   return res;
 }
 
 EILModelResult TActivity::compute_tlm(char ModCode, double I, double z_eff,
                                       double C1, double C2, double sig0,
                                       double sig1, double sig2, double x_slip,
-                                      double debye_m) const {
+                                      double debye_m, char zeff_mode) const {
   double sigma0 = sig0;
   double sigma_beta = sig1;
   double sigma2 = sig2; // d-plane charge density from mCDc[][CHARGE_ON_C]
   double sigmad = -(sigma0 + sigma_beta + sigma2);
   double sigmanet = sigma0 + sigma_beta + sigma2 + sigmad;
 
-  double cap_d = calc_cap_d_from_sigma_d(sigmad, I);
-  double psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  double cap_d = 0.0, psi_d = 0.0;
+  if (zeff_mode == ZEFF_GRAHAME) {
+    calc_grahame_multiion(sigmad, I, psi_d, cap_d, z_eff);
+  } else {
+    cap_d = calc_cap_d_from_sigma_d(sigmad, I, z_eff);
+    psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  }
   double psi_beta = psi_d + ((sigma0 + sigma_beta) / C2); // sigma2 is outside C2
   double psi_0 = psi_beta + (sigma0 / C1);
   double zeta = calc_gc_potential_at_distance(psi_d, I, x_slip, z_eff);
+  const double d01 = calc_stern_thickness_nm(C1);
+  const double d1d = calc_stern_thickness_nm(C2);
 
   EILModelResult res;
   res.modelcode = ModCode;
@@ -1142,26 +1366,35 @@ EILModelResult TActivity::compute_tlm(char ModCode, double I, double z_eff,
   res.psid = psi_d;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld01 = d01;
+  res.sld02 = d01 + d1d;
+  res.sld0d = d01 + d1d;
   return res;
 }
 
 EILModelResult TActivity::compute_cd_music(char ModCode, double I, double z_eff,
                                            double C1, double C2, double sig0,
                                            double sig1, double sig2,
-                                           double x_slip,
-                                           double debye_m) const {
+                                           double x_slip, double debye_m,
+                                           char zeff_mode) const {
   double sigma0 = sig0;
   double sigma1 = sig1;
   double sigma2 = sig2; // 2-plane (d-plane) charge density from mCDc[][CHARGE_ON_C]
   double sigmad = -(sigma0 + sigma1 + sigma2);
   double sigmanet = sigma0 + sigma1 + sigma2 + sigmad;
 
-  double cap_d = calc_cap_d_from_sigma_d(sigmad, I);
-  double psi_2 = calc_psi_d_from_sigma_d(sigmad, I, z_eff); // 2-plane == d-plane
+  double cap_d = 0.0, psi_2 = 0.0; // 2-plane == d-plane
+  if (zeff_mode == ZEFF_GRAHAME) {
+    calc_grahame_multiion(sigmad, I, psi_2, cap_d, z_eff);
+  } else {
+    cap_d = calc_cap_d_from_sigma_d(sigmad, I, z_eff);
+    psi_2 = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  }
   double psi_1 = psi_2 + ((sigma0 + sigma1) / C2);          // sigma2 is outside C2
   double psi_0 = psi_1 + (sigma0 / C1);
   double zeta = calc_gc_potential_at_distance(psi_2, I, x_slip, z_eff);
+  const double d01 = calc_stern_thickness_nm(C1);
+  const double d1d = calc_stern_thickness_nm(C2);
 
   EILModelResult res;
   res.modelcode = ModCode;
@@ -1177,49 +1410,68 @@ EILModelResult TActivity::compute_cd_music(char ModCode, double I, double z_eff,
   res.psid = psi_2;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld01 = d01;
+  res.sld02 = d01 + d1d;
+  res.sld0d = d01 + d1d;
   return res;
 }
 
 EILModelResult TActivity::compute_bsm(char ModCode, double I, double z_eff,
-                                      double C1, double sig0, double sig2,
-                                      double x_slip, double debye_m) const {
+                                      double C1, double sig0, double sig1,
+                                      double sig2, double x_slip,
+                                      double debye_m, char zeff_mode) const {
+  // W-04: include sig1 in BSM charge balance and map both B and C planes to psi_d
   double sigma0 = sig0;
+  double sigma1 = sig1;
   double sigma2 = sig2; // d-plane charge density from mCDc[][CHARGE_ON_C]
-  double sigmad = -(sigma0 + sigma2);
-  double sigmanet = sigma0 + sigma2 + sigmad;
+  double sigmad = -(sigma0 + sigma1 + sigma2);
+  double sigmanet = sigma0 + sigma1 + sigma2 + sigmad;
 
-  double cap_d = calc_cap_d_from_sigma_d(sigmad, I);
-  double psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  double cap_d = 0.0, psi_d = 0.0;
+  if (zeff_mode == ZEFF_GRAHAME) {
+    calc_grahame_multiion(sigmad, I, psi_d, cap_d, z_eff);
+  } else {
+    cap_d = calc_cap_d_from_sigma_d(sigmad, I, z_eff);
+    psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  }
   double psi_0 = psi_d + (sigma0 / C1);
   double zeta = calc_gc_potential_at_distance(psi_d, I, x_slip, z_eff);
+  const double d0d = calc_stern_thickness_nm(C1);
 
   EILModelResult res;
   res.modelcode = ModCode;
   res.name = "Basic Stern Model (BSM)";
   res.sigma0 = sigma0;
-  res.sigma1 = 0.0;
+  res.sigma1 = sigma1;
   res.sigma2 = sigma2;
   res.sigmad = sigmad;
   res.sigmanet = sigmanet;
   res.psi0 = psi_0;
-  res.psi1 = 0.0;
+  res.psi1 = psi_d;
   res.psi2 = psi_d;
   res.psid = psi_d;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld01 = d0d;
+  res.sld02 = d0d;
+  res.sld0d = d0d;
   return res;
 }
 
 EILModelResult TActivity::compute_ddl(char ModCode, double I, double z_eff,
-                                      double sig0, double x_slip) const {
+                                      double sig0, double x_slip,
+                                      char zeff_mode) const {
   double sigma0 = sig0;
   double sigmad = -sigma0;
   double sigmanet = sigma0 + sigmad;
 
-  double cap_d = calc_cap_d_from_sigma_d(sigmad, I);
-  double psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  double cap_d = 0.0, psi_d = 0.0;
+  if (zeff_mode == ZEFF_GRAHAME) {
+    calc_grahame_multiion(sigmad, I, psi_d, cap_d, z_eff);
+  } else {
+    cap_d = calc_cap_d_from_sigma_d(sigmad, I, z_eff);
+    psi_d = calc_psi_d_from_sigma_d(sigmad, I, z_eff);
+  }
   double psi_0 = psi_d;
   double zeta = calc_gc_potential_at_distance(psi_d, I, x_slip, z_eff);
 
@@ -1237,7 +1489,6 @@ EILModelResult TActivity::compute_ddl(char ModCode, double I, double z_eff,
   res.psid = psi_d;
   res.zeta = zeta; // perhaps not reliable in case of DDL model
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
   return res;
 }
 
@@ -1265,7 +1516,7 @@ EILModelResult TActivity::compute_ccm(char ModCode, double C1,
   res.psid = psi_d;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld0d = calc_stern_thickness_nm(C1);
   return res;
 }
 
@@ -1304,14 +1555,6 @@ EILModelResult TActivity::compute_tce(char ModCode, double I, double z_eff,
       (!par_uninit && par[MSDT_TCE_PA1] > 0.0) ? par[MSDT_TCE_PA1] : 1.4;
   const double a2 =
       (!par_uninit && par[MSDT_TCE_PA2] > 0.0) ? par[MSDT_TCE_PA2] : 11.0;
-  const double a3 =
-      par_uninit ? ((par && par[MSDT_TCE_PA3] != 0.0 &&
-                     std::isfinite(par[MSDT_TCE_PA3]))
-                        ? par[MSDT_TCE_PA3]
-                        : -0.02)
-                 : ((par && std::isfinite(par[MSDT_TCE_PA3]))
-                        ? par[MSDT_TCE_PA3]
-                        : 0.0);
 
   const double sigma0 = sig0;
   const double sigma_beta = sig1;
@@ -1322,10 +1565,9 @@ EILModelResult TActivity::compute_tce(char ModCode, double I, double z_eff,
 
   const double I_clamped = std::clamp(I, 1.0e-6, 10.0);
   const double log10_I = std::log10(I_clamped);
-  const double neg_log10_I = std::max(0.0, -log10_I);
   const double A1 = std::max(0.2, a1 - 1.2 * log10_I) / std::max(z_eff, 1.0);
   const double A2 = std::max(0.5, a2 + log10_I);
-  const double A3 = a3 * std::pow(neg_log10_I, 1.60);
+  const double A3 = calc_tce_spillover_A3(par, I);
 
   const double F_RT = act.FRT;
   const double arg = A2 * (q_edge + A3);
@@ -1338,6 +1580,8 @@ EILModelResult TActivity::compute_tce(char ModCode, double I, double z_eff,
   const double psi_0 = (C1 > 1.0e-9) ? (psi_beta + (sigma0 / C1)) : psi_beta;
   const double zeta = calc_gc_potential_at_distance(psi_d, I, x_slip, z_eff);
 
+  const double d01 = calc_stern_thickness_nm(C1);
+  const double d1d = calc_stern_thickness_nm(C2);
   EILModelResult res;
   res.modelcode = ModCode;
   res.name = "TLM/3LM for clay edge with basal charge spillover";
@@ -1352,7 +1596,9 @@ EILModelResult TActivity::compute_tce(char ModCode, double I, double z_eff,
   res.psid = psi_d;
   res.zeta = zeta;
   res.cap_d = cap_d;
-  // res.sld01 = dist01; ....
+  res.sld01 = d01;
+  res.sld02 = d01 + d1d;
+  res.sld0d = d01 + d1d;
   return res;
 }
 
@@ -1401,29 +1647,29 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
                        : 1.0;   // molar mass of the sorbent as a whole
   ka = k - (act.FIs - act.FIa); // index for sorption arrays only
   // Initialization of work array: D[NSURFSITES][MNST]
-  for (i = 0; i < MNST; i++) // SCM Modernization: loop over MNST surf patches
+  for (i = 0; i < MNST; i++) // SCM Modernization: loop over MNST surf domains
   {
     iSurf[i] = -1;
     for (ii = 0; ii < NSURFSITES; ii++) { // SCM Modernization: site types
-      act.D[ii][i] = 0.0;     // matrix for sites totals in surface types
+      act.D[ii][i] = 0.0;     // matrix for sites totals in surface domains
       XFTS_site[ii][i] = 0.0; // matrix for surf species totals on site types
       iSite[ii] = -1;         // index for site type
       sj[ii] = 0.0;           // moles of sites occupied on this site type
     }
     if (ka >= 0 && ka < act.FIa && act.XFTS)
-      act.XFTS[ka][i] = 0.0; // matrix for surf species totals in surface types
+      act.XFTS[ka][i] = 0.0; // matrix for surf species totals in surface domains
   }
   // Extraction of site indices for the neutral >OH group
   for (j = jb; j < je; j++) {
     ja = j - (act.Ls - act.Lads);   // surf species index among sorption phases
     if (act.SATT[ja] == SAT_SOLV) { // surface "water" OH group
-      ist = act.SATX[ja][XL_ST];    // surface type
+      ist = act.SATX[ja][XL_ST];    // surface domain
       if (ist < 0 || ist >= MNST)
         ist = 0;
-      iSurf[ist] = ja;
+      iSurf[ist] = j; // W-03: store global DC index j (act.X[j] indexed below)
       for (iss = 0; iss < NSURFSITES; iss++)
         if (act.XSMD[ja][iss] > 0) // num bonds to site type
-          iSite[iss] = ja;
+          iSite[iss] = j;
     }
     if (act.DCC[j] == DC_SUR_CARRIER || act.DCC[j] == DC_SUR_MINAL ||
         act.DCC[j] == DC_PEL_CARRIER || act.SATT[ja] == SAT_SOLV)
@@ -1541,19 +1787,65 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
         GamC = act.DNS; // default surface capacity 20 mkmol/m2 (12.044 1/nm2)
       }
       double f_area_st =
-          act.MASDT[ka][ist][MSDT_FSUTSA]; // area fraction of this surface type
-      if (f_area_st < 1e-6)
-        continue; // potentially severe error - null area fraction of surface
-                  // type
+          act.MASDT[ka][ist][MSDT_FSUTSA]; // area fraction of this surface domain
+      const double area_factor = XVk * Mm * f_area_st * act.Aalp[k];
+      if (f_area_st < 1e-6 || !std::isfinite(area_factor) ||
+          area_factor <= 1e-30)
+        continue; // potentially severe error - null area fraction or surface area
       // double GamJ = xj / XVk / Mm / f_area_st * 1e6 / act.Aalp[k] / 1.66054;
       //  this species surface density, 1/nm2
-      GamJ = xj * 1e6 / (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
+      GamJ = xj * 1e6 / area_factor / 1.66054;
       // act.SCMC[ka][ist][SCMC_EILM_CODE];
       char ST_SACT_CODE =
           act.SCMC[ka][ist]
-                  [SCMC_SACT_CODE]; // Overall SACT model code for surface type
+                  [SCMC_SACT_CODE]; // Overall SACT model code for surface domain
       char SS_SACT_CODE =
           act.SATT[ja]; // Individual SACT model code for surface species
+
+      // W-07: port clear_sact_terms, resolve_site_index, resolve_gam_c from TMultiBase
+      auto clear_sact_terms = [&](long int jj_dc, long int jj_ads) {
+        act.lnGam[jj_dc] = 0.0;
+        act.lnSACT[jj_dc] = 0.0;
+        act.lnGammF[jj_dc] = 0.0;
+        if (act.lnSAC) {
+          act.lnSAC[jj_ads][0] = 0.0;
+          act.lnSAC[jj_ads][1] = 0.0;
+          act.lnSAC[jj_ads][2] = 0.0;
+        }
+      };
+      auto resolve_site_index = [&](long int jj_ads) {
+        long int idx = (act.SATX[jj_ads][XL_SI] >= 0 &&
+                        act.SATX[jj_ads][XL_SI] < NSURFSITES)
+                           ? act.SATX[jj_ads][XL_SI]
+                           : 0;
+        if (act.XSMD) {
+          for (int s_idx = 0; s_idx < NSURFSITES; s_idx++) {
+            if (act.XSMD[jj_ads][s_idx] > 0) {
+              idx = s_idx;
+              break;
+            }
+          }
+        }
+        return idx;
+      };
+      auto resolve_gam_c = [&](double primary, double fallback,
+                               const char *isotherm_name) -> double {
+        if (std::isfinite(primary) && primary > 1e-15)
+          return primary;
+        if (std::isfinite(fallback) && fallback > 1e-15) {
+          gems_logger->warn(
+              "{}: missing/zero primary site density GamC={}; using fallback "
+              "density={} (ka={} ist={} j={})",
+              isotherm_name, primary, fallback, ka, ist, j);
+          return fallback;
+        }
+        gems_logger->warn(
+            "{}: zero or non-finite GamC={} (fallback={}); skipping SACT to "
+            "prevent NaN (ka={} ist={} j={})",
+            isotherm_name, primary, fallback, ka, ist, j);
+        return 0.0;
+      };
+      const double masdj_den = act.MASDJ ? act.MASDJ[ja][PI_DEN] : 0.0;
 
       switch (SS_SACT_CODE) // individual SACT model code for surface species
       {
@@ -1565,6 +1857,11 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. k= {} ist= {}",
               dentt, dentsn, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, act.DNS, "SACT_LAN_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
@@ -1594,22 +1891,16 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = act.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (act.SATX[ja][XL_SI] >= 0 && act.SATX[ja][XL_SI] < NSURFSITES)
-                 ? act.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (act.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJC = (XSk[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJC = (XSk[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum density of all competing surface species instead of GamJ
         // correct by subtracting =SOH surface solvent?
         thetaC = 1.0;
-        GamC = GamS[si]; // site type full coverage density parameter Nfsp
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_LAN_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         // May be needed to make this optional
         thetaJC = GamJC / GamC; // sum of surf species coverage fraction
         q2theta = update_q2_theta(thetaJC);
@@ -1641,23 +1932,17 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = act.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (act.SATX[ja][XL_SI] >= 0 && act.SATX[ja][XL_SI] < NSURFSITES)
-                 ? act.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (act.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJC = (XSs[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJC = (XSs[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum covered sites of all competing surface species of various
         // denticity instead of GamJ. XSs[si] accounts for sites consumption by
         // mobile and rotating surface species of different denticity
         thetaC = 1.0;
-        GamC = GamS[si];        // full site type occupation density parameter
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_LMDX_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         thetaJC = GamJC / GamC; // sum of surf sites coverage fraction
         q2theta = update_q2_theta(thetaJC);
         // truncated difference of sites sum coverage fraction and
@@ -1678,25 +1963,31 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
       case SACT_QCA2_NCOMP: // dentt = 2;     // code '2'
       case SACT_QCA1_NCOMP: // dentt = 1;     // code '1'
       case SACT_QCA_NCOMP:  // QCA isotherm for immobilized surf species
+        if (dentt <= 0) {
+          // W-09: fallback to code digit when XSMD denticity sum is 0
+          long int code_digit = 1;
+          if (SS_SACT_CODE == SACT_QCA4_NCOMP)
+            code_digit = 4;
+          else if (SS_SACT_CODE == SACT_QCA3_NCOMP)
+            code_digit = 3;
+          else if (SS_SACT_CODE == SACT_QCA2_NCOMP)
+            code_digit = 2;
+          dentt = std::max(1L, code_digit);
+        }
         if (dentsn != 1) {
           gems_logger->debug("SACT_QCA_NCOMP Error: dentsn={} must "
                              "be 1. k= {} ist= {}",
                              dentsn, ka, ist);
           // break; // potentially error? // so far only one site type used
         }
-        // Find out which site type is used
-        si = (act.SATX[ja][XL_SI] >= 0 && act.SATX[ja][XL_SI] < NSURFSITES)
-                 ? act.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (act.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
+        si = resolve_site_index(ja);
+        GamJ = xj * 1e6 / area_factor / 1.66054;
+        thetaC = 1.0;
+        GamC = resolve_gam_c(GamC, GamS[si], "SACT_QCA_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
           break;
         }
-        GamJ = xj * 1e6 / (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
-        thetaC = 1.0;
-        // GamC = GamS[si]; // site type density parameter
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         q2theta = update_q2_theta(thetaJ, thetaC, dentt);
         q1theta = update_q2_theta(thetaJ, thetaC, 1);
@@ -1727,23 +2018,17 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
           sjsurfsolv = act.X[jsurfsolv];
         else
           sjsurfsolv = 0.0; // this controls non-competition of surf solvent
-        // Find out which site type is used
-        si = (act.SATX[ja][XL_SI] >= 0 && act.SATX[ja][XL_SI] < NSURFSITES)
-                 ? act.SATX[ja][XL_SI]
-                 : 0;
-        for (int iss = 0; iss < NSURFSITES; iss++) {
-          if (act.XSMD[ja][iss] <= 0) // bonds to this site type
-            continue;
-          si = iss;
-          break;
-        }
-        GamJ = xj * 1e6 / (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
-        GamJC = (XSk[si] - sjsurfsolv) * 1e6 /
-                (XVk * Mm * f_area_st * act.Aalp[k]) / 1.66054;
+        si = resolve_site_index(ja);
+        GamJ = xj * 1e6 / area_factor / 1.66054;
+        GamJC = (XSk[si] - sjsurfsolv) * 1e6 / area_factor / 1.66054;
         // Sum density of all competing surface species instead of GamJ
         // correct by subtracting =SOH surface solvent?
         thetaC = 1.0;
-        GamC = GamS[si]; // site type full coverage density parameter Nfsp
+        GamC = resolve_gam_c(GamS[si], masdj_den, "SACT_FFG_COMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         // May be needed to make this optional (use that from MASDJ)
         thetaJ = GamJ / GamC;   // surf species site coverage fraction
         thetaJC = GamJC / GamC; // sum of surf species coverage fraction
@@ -1752,8 +2037,8 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
         // Calculation of the Frumkin exponential term
         if (fabs(alpF) < 1e-9 || fabs(cN) < 1e-9)
           eF = 0.0;
-        else { // changed from cN to -cN on 16.09.2005 by KD
-          eF = -cN * alpF * xj * thetaJ; // Fi = Fi'/(kT) Bockris p.938
+        else { // W-05: intensive coverage fraction thetaJ without extensive xj
+          eF = -cN * alpF * thetaJ; // Fi = Fi'/(kT) Bockris p.938
         }
         act.lnGam[j] = ISAT + eF;
         act.lnSACT[j] = ISAT;
@@ -1770,6 +2055,11 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. k= {} ist= {}",
               dentt, dentsn, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, act.DNS, "SACT_FFG_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
@@ -1798,6 +2088,11 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
               dentt, dentsn, ka, ist);
           // break; // potentially severe error
         }
+        GamC = resolve_gam_c(GamC, act.DNS, "SACT_PIV_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
+        }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         thetaC = 1.0;
         q2theta = update_q2_theta(thetaJ);
@@ -1809,8 +2104,8 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
           eF = 0.0;
         else {
           // Calculation of the Pivovarov 98 exponential correction term
-          //          double pivovar = xj0 / (xj0 + xj * (cN - 1));
-          double pivovar = GamC / (GamC + GamJ * (cN - 1));
+          const double piv_den = GamC + GamJ * (cN - 1);
+          double pivovar = (std::fabs(piv_den) > 1e-15) ? (GamC / piv_den) : 1.0;
           eF = cN * alpF * thetaJ * pivovar;
         }
         act.lnGam[j] = ISAT + eF;
@@ -1828,6 +2123,11 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
               "both be 1. k= {} ist= {}",
               dentt, dentsn, ka, ist);
           // break; // potentially severe error
+        }
+        GamC = resolve_gam_c(GamC, act.DNS, "SACT_VIR_NCOMP");
+        if (GamC <= 1e-15) {
+          clear_sact_terms(j, ja);
+          break;
         }
         thetaJ = GamJ / GamC; // surf species site coverage fraction
         ISAT = 0.0;

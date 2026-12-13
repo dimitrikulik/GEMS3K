@@ -569,20 +569,16 @@ double TMultiBase::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
     if (pm.PHC[k] == PH_SORPTION ||
         pm.PHC[k] == PH_POLYEL) {  // only sorption phases w/o site balances
       if (/*Mk > 1e-9 &&*/ jc < 0) // Mk is carrier molar mass in g/mkmol
-      { // Correction for standard density, surface area and surface type
-        // fraction  - so far whole sorbent only (jc == -1)
-        FactSur = pm.FWGTS[k] / pm.XFA[k] * pm.Aalp[k] * pa_p->DNS * 1.66054 *
-                  1e-6; //  moles/moles
-        // FactSur = Mk * (pm.Aalp[k]) * pa_p->DNS * 1.66054;
+      { // W-01: include surface-domain area fraction
+        // pm.MASDT[ka][ist][MSDT_FSUTSA] into FactSur; FactSurT log term unused
+        const double f_area_st =
+            (pm.MASDT && ka >= 0 && ka < pm.FIa && ist >= 0 && ist < MNST)
+                ? pm.MASDT[ka][ist][MSDT_FSUTSA]
+                : 1.0;
+        FactSur = pm.FWGTS[k] / pm.XFA[k] * pm.Aalp[k] * f_area_st *
+                  pa_p->DNS * 1.66054 * 1e-6; //  moles/moles
         // FactSur is adsorbed amount at st. surf. density per mole of sorbent
-        // SCM Modernization: MASDT[k][ist][MSDT_FSUTSA] is reactive area
-        // fraction of surface type ist
-        // FactSurT = FactSur * (pm.MASDT[ka][ist][MSDT_FSUTSA]);
-        // F0 -= log(Mk*(pm.Nfsp[k][ist])*(pm.Aalp[k])*pa->p.DNS*1.66054);
-        // F0 -= log(FactSurT);
         F0 -= FactSur / (1. + FactSur); // Eq (5.8)
-        // F0 -= (pm.Aalp[k])*Mk*pa->p.DNS*1.66054 /
-        // ( 1.0 + (pm.Aalp[k])*Mk*pa->p.DNS*1.66054 );
       }
     }
     break;
@@ -1145,7 +1141,11 @@ void TMultiBase::ConvertDCC() {
         break;
         // Remapping
       case DC_SUR_GROUP:
-        DCCW = DC_ASYM_SPECIES;
+        // W-08: treat '@' consistently with other surface species in PH_ADSSBEIL
+        if (pm.PHC[k] == PH_ADSSBEIL)
+          DCCW = DC_SYMMETRIC;
+        else
+          DCCW = DC_ASYM_SPECIES;
         break;
       case DC_IESC_A:
       case DC_IEWC_B:

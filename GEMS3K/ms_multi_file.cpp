@@ -663,7 +663,7 @@ void TMultiBase::to_file(GemDataStream &ff) {
     ff.writeArray((char *)pm.SM3, MAXDCNAME * pm.Lads);
     ff.writeArray(pm.DCC3, pm.Lads);
     ff.writeArray((double *)pm.D, NSURFSITES * MNST);
-    ff.writeArray((double *)pm.XFTS, NSURFSITES * MNST);
+    ff.writeArray((double *)pm.XFTS, pm.FIa * MNST);
   }
 
   if (pm.PG > 0) {
@@ -714,13 +714,14 @@ void TMultiBase::to_file(GemDataStream &ff) {
     long int IsoCtSum, IsoScSum;
     long int IsoPcSum, xSMdSum;
     getLsISmosum(IsoCtSum, IsoScSum, IsoPcSum, xSMdSum);
-    if (xSMdSum > 0)
+    // W-13: XSMD & mCDc already written in Part 2 sorption block when pm.Lads > 0
+    if (pm.Lads == 0 && xSMdSum > 0)
       ff.writeArray((long int *)pm.XSMD, xSMdSum);
     ff.writeArray(pm.IsoPc, IsoPcSum);
     ff.writeArray(pm.IsoSc, IsoScSum);
     ff.writeArray(pm.IsoCt, IsoCtSum);
     ff.writeArray(pm.EImc, EImcSum);
-    if (mCDcSum > 0)
+    if (pm.Lads == 0 && mCDcSum > 0)
       ff.writeArray((double *)pm.mCDc, mCDcSum);
 
     ff.writeArray(pm.FWGTS, pm.FIs);
@@ -939,7 +940,7 @@ void TMultiBase::from_file(GemDataStream &ff) {
     ff.readArray((char *)pm.SM3, MAXDCNAME * pm.Lads);
     ff.readArray(pm.DCC3, pm.Lads);
     ff.readArray((double *)pm.D, NSURFSITES * MNST);
-    ff.readArray((double *)pm.XFTS, NSURFSITES * MNST);
+    ff.readArray((double *)pm.XFTS, pm.FIa * MNST);
   }
 
   if (pm.PG > 0) {
@@ -1004,7 +1005,7 @@ void TMultiBase::from_file(GemDataStream &ff) {
     long int IsoPcSum, xSMdSum;
     getLsISmosum(IsoCtSum, IsoScSum, IsoPcSum, xSMdSum);
 
-    if (xSMdSum > 0) {
+    if (pm.Lads == 0 && xSMdSum > 0) {
       alloc_XSMD(xSMdSum);
       ff.readArray((long int *)pm.XSMD, xSMdSum);
     }
@@ -1012,7 +1013,7 @@ void TMultiBase::from_file(GemDataStream &ff) {
     alloc_IsoSc(IsoScSum);
     alloc_IsoCt(IsoCtSum);
     alloc_EImc(EImcSum);
-    if (mCDcSum > 0) {
+    if (pm.Lads == 0 && mCDcSum > 0) {
       alloc_mCDc(mCDcSum);
       ff.readArray((double *)pm.mCDc, mCDcSum);
     }
@@ -1245,7 +1246,7 @@ void TMultiBase::to_text_file(const std::string &path, bool append) {
       prar.writeArray("mCDc", &pm.mCDc[0][0], pm.Lads * DMCDC);
     prar.writeArray("lnSAC", &pm.lnSAC[0][0], pm.Lads * 4);
     prar.writeArray("D", &pm.D[0][0], NSURFSITES * MNST);
-    prar.writeArray("XFTS", &pm.XFTS[0][0], NSURFSITES * MNST);
+    prar.writeArray("XFTS", &pm.XFTS[0][0], pm.FIa * MNST);
   }
 
   if (pm.PG > 0) {
@@ -1294,7 +1295,7 @@ void TMultiBase::to_text_file(const std::string &path, bool append) {
     long int IsoPcSum, xSMdSum;
     getLsISmosum(IsoCtSum, IsoScSum, IsoPcSum, xSMdSum);
     prar.writeArray("LsISmo", pm.LsISmo, pm.FIs * 4);
-    if (xSMdSum > 0)
+    if (pm.Lads == 0 && xSMdSum > 0)
       prar.writeArray("XSMD", (long int *)pm.XSMD, xSMdSum);
     prar.writeArray("IsoPc", pm.IsoPc, IsoPcSum);
     prar.writeArray("IsoSc", pm.IsoSc, IsoScSum);
@@ -1303,7 +1304,7 @@ void TMultiBase::to_text_file(const std::string &path, bool append) {
     getLsESmosum(EImcSum, mCDcSum);
     prar.writeArray("LsESmo", pm.LsESmo, pm.FIs * 4);
     prar.writeArray("EImc", pm.EImc, EImcSum);
-    if (mCDcSum > 0)
+    if (pm.Lads == 0 && mCDcSum > 0)
       prar.writeArray("mCDc", (double *)pm.mCDc, mCDcSum);
 
     prar.writeArray("FWGTS", pm.FWGTS, pm.FIs);

@@ -346,7 +346,7 @@ ndh,    /// TW new: number of generic DH coefficients (rows in dhc array)
       /// number of parameter coeffs in parallel reaction term nrpC[k]; number
       /// of parameters per species in activity products naptC[k]; nAscC number
       /// of parameter coefficients in As correction; nFaces[k] number of
-      /// (separately considered) crystal faces or surface patches ( 1 to 4 )
+      /// (separately considered) crystal faces or surface domains ( 1 to 4 )
       /// [Fi][6]
       *LsUpt, ///< new: number of uptake kinetics model parameters
               ///< (coefficients) numpC[k];
@@ -355,7 +355,7 @@ ndh,    /// TW new: number of generic DH coefficients (rows in dhc array)
               ///< in activity products (-> += LsKin[k][1])
       (*ocPRkC)[2], ///< new: Collected array of operation codes for kinetic
                     ///< parallel reaction terms (-> += LsKin[k][0])
-      /// and indexes of faces (surface patches)
+      /// and indexes of faces (surface domains)
       *xICuC; ///< new: Collected array of IC species indexes used in partition
               ///< (fractionation) coefficients  ->L1[k]   TBD
   double
@@ -443,8 +443,8 @@ ndh,    /// TW new: number of generic DH coefficients (rows in dhc array)
   // Tier 2: Surface site types [NSURFSITES=8]
   double (*Nfsp)[NSURFSITES][NFSIT];
   ///< SCM Modernization: Site densities [FIa][NSURFSITES=8][NFSIT=4]
-  // Tier 1: Surface types / patches [MNST=4]
-  double (*MASDT)[MNST][NMSDT]; ///< SCM Modernization: Area fraction and patch
+  // Tier 1: Surface types / domains [MNST=4]
+  double (*MASDT)[MNST][NMSDT]; ///< SCM Modernization: Area fraction and domain
                                 ///< isotherm parameters [FIa][MNST=4][NMSDT=4]
   double (
       *XcapA)[MNST]; ///< Capacitance density of 0 EIL layer, F/m2 [FIa][FIat]
@@ -605,7 +605,7 @@ ndh,    /// TW new: number of generic DH coefficients (rows in dhc array)
   double (*XpsiZ)[MNST]; ///< New Zeta potential at slip plane,V [FIa][FIat]
 
   double (*XFTS)[MNST]; ///< Total number of moles of surface DCs at surface
-                        ///< type [NSURFSITES][FIat]
+                        ///< domain [FIa][FIat]
   //
   double *X, ///< DC quantities at eqstate x_j, moles - primal IPM solution [L]
       *Y,    ///< Copy of x_j from previous IPM iteration [0:L-1]
@@ -1070,26 +1070,39 @@ protected:
   double calc_water_permittivity(double T_kelvin = 298.15,
                                  double P_bar = 1.0) const;
   double calc_debye_length(double I) const;
-  double calc_cap_d_from_sigma_d(double sigma_d, double I) const;
+  double calc_effective_valency(char zeff_mode = ZEFF_AUTO,
+                                double sigma_d = 0.0) const;
+  double calc_stern_thickness_nm(double C, double eps_stern = 10.0) const;
+  double calc_diffuse_exclusion_nm(double psi_d, double debye_m,
+                                   double z_eff = 1.0) const;
+  double calc_cap_d_from_sigma_d(double sigma_d, double I,
+                                 double z_eff = 1.0) const;
   double calc_psi_d_from_sigma_d(double sigma_d, double I, double z_eff) const;
+  void calc_grahame_multiion(double sigma_d, double I, double &psi_d,
+                             double &cap_d,
+                             double z_eff_fallback = 1.0) const;
   double calc_gc_potential_at_distance(double psi_d, double I, double x_dist,
                                        double z_eff = 1.0) const;
   // Individual EIL Model Solvers
   EILModelResult compute_flm(char ModCode, double I, double z_eff, double C1,
                              double C2, double C3, double sig0, double sig1,
-                             double sig2, double x_slip, double debye_m) const;
+                             double sig2, double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_tlm(char ModCode, double I, double z_eff, double C1,
                              double C2, double sig0, double sig1, double sig2,
-                             double x_slip, double debye_m) const;
+                             double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_cd_music(char ModCode, double I, double z_eff,
                                   double C1, double C2, double sig0,
                                   double sig1, double sig2, double x_slip,
-                                  double debye_m) const;
+                                  double debye_m,
+                                  char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_bsm(char ModCode, double I, double z_eff, double C1,
-                             double sig0, double sig2, double x_slip,
-                             double debye_m) const;
+                             double sig0, double sig1, double sig2,
+                             double x_slip, double debye_m,
+                             char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_ddl(char ModCode, double I, double z_eff, double sig0,
-                             double x_slip) const;
+                             double x_slip, char zeff_mode = ZEFF_AUTO) const;
   EILModelResult compute_ccm(char ModCode, double C1, double sig0) const;
   EILModelResult compute_nem(char ModCode, double sig0) const;
   EILModelResult compute_tce(char ModCode, double I, double z_eff, double C1,

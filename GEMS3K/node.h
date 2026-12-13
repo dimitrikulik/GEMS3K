@@ -1492,7 +1492,7 @@ public:
     Lads_ka_val = Get_Lads_ka(ka);
   }
 
-  /// Get Zeff - Effective mean-field valency of aqueous electrolyte
+  /// Get Zeff - Global aqueous quartic RMS mean-field valency z_eff^(4)
   inline double Get_Zeff() const { return pmm ? pmm->Zeff : 0.0; }
   inline void Get_Zeff(double &Zeff_val) const { Zeff_val = Get_Zeff(); }
 
@@ -2150,6 +2150,33 @@ public:
     eil_code = Get_EIL_code(ka, ist);
   }
 
+  /// Set per-sorption-phase diffuse-layer z_eff / multi-ion Grahame mode
+  /// stored in pm.sMod[k][7] (W-17: 'N','4','3','2','1','C','G')
+  inline void Set_ZeffMode(const char zeff_mode, const long int ka) {
+    if (pmm && pmm->sMod && ka >= 0 && ka < pmm->FIa) {
+      const long int k = pmm->FIs - pmm->FIa + ka;
+      if (k >= 0 && k < pmm->FIs) {
+        pmm->sMod[k][7] = zeff_mode;
+        load_thermodynamic_data = false;
+      }
+    }
+  }
+  /// Get per-sorption-phase diffuse-layer z_eff / multi-ion Grahame mode
+  /// stored in pm.sMod[k][7] (returns ZEFF_AUTO 'N' if unset/blank)
+  inline char Get_ZeffMode(const long int ka) const {
+    if (pmm && pmm->sMod && ka >= 0 && ka < pmm->FIa) {
+      const long int k = pmm->FIs - pmm->FIa + ka;
+      if (k >= 0 && k < pmm->FIs) {
+        const char c = pmm->sMod[k][7];
+        return (c == '\0' || c == ' ') ? ZEFF_AUTO : c;
+      }
+    }
+    return '\0';
+  }
+  inline void Get_ZeffMode(char &zeff_mode, const long int ka) const {
+    zeff_mode = Get_ZeffMode(ka);
+  }
+
   /// Set the SACT model code for ist surface type on ka sorption phase
   /// (for no-site-balance sorption phases only)
   inline void Set_SACT_code(const char sact_code, const long int ka,
@@ -2481,21 +2508,21 @@ public:
     psi_Z_val = Get_psi_Z(ka, ist);
   }
 
-  /// Get Xfts - Total number of moles of surface species iss at surface type
-  /// ist
-  inline double Get_Xfts(const long int iss, const long int ist) const {
-    return (pmm && pmm->XFTS && iss >= 0 && iss < NSURFSITES && ist >= 0 &&
+  /// Get Xfts - Total number of moles of surface species on sorption phase ka
+  /// at surface domain ist
+  inline double Get_Xfts(const long int ka, const long int ist) const {
+    return (pmm && pmm->XFTS && ka >= 0 && ka < pmm->FIa && ist >= 0 &&
             ist < MNST)
-               ? pmm->XFTS[iss][ist]
+               ? pmm->XFTS[ka][ist]
                : 0.0;
   }
-  inline void Get_Xfts(double &Xfts_val, const long int iss,
+  inline void Get_Xfts(double &Xfts_val, const long int ka,
                        const long int ist) const {
-    Xfts_val = Get_Xfts(iss, ist);
+    Xfts_val = Get_Xfts(ka, ist);
   }
 
   /// Get Dfts - Total number of moles of occupied surface sites iss at surface
-  /// type ist
+  /// domain ist
   inline double Get_Dfts(const long int iss, const long int ist) const {
     return (pmm && pmm->D && iss >= 0 && iss < NSURFSITES && ist >= 0 &&
             ist < MNST)
