@@ -1831,16 +1831,30 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
         if (std::isfinite(primary) && primary > 1e-15)
           return primary;
         if (std::isfinite(fallback) && fallback > 1e-15) {
-          ipm_logger->warn(
-              "{}: missing/zero primary site density GamC={}; using fallback "
-              "density={} (IT={} ka={} ist={} j={})",
-              isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+          if (pm.IT == 0) {
+            ipm_logger->warn(
+                "{}: missing/zero primary site density GamC={}; using fallback "
+                "density={} (IT={} ka={} ist={} j={})",
+                isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+          } else {
+            ipm_logger->debug(
+                "{}: missing/zero primary site density GamC={}; using fallback "
+                "density={} (IT={} ka={} ist={} j={})",
+                isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+          }
           return fallback;
         }
-        ipm_logger->warn(
-            "{}: zero or non-finite GamC={} (fallback={}); skipping SACT to "
-            "prevent NaN (IT={} ka={} ist={} j={})",
-            isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+        if (pm.IT == 0) {
+          ipm_logger->warn(
+              "{}: zero or non-finite GamC={} (fallback={}); skipping SACT to "
+              "prevent NaN (IT={} ka={} ist={} j={})",
+              isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+        } else {
+          ipm_logger->debug(
+              "{}: zero or non-finite GamC={} (fallback={}); skipping SACT to "
+              "prevent NaN (IT={} ka={} ist={} j={})",
+              isotherm_name, primary, fallback, pm.IT, ka, ist, j);
+        }
         return 0.0;
       };
       const double masdj_den = pm.MASDJ ? pm.MASDJ[ja][PI_DEN] : 0.0;

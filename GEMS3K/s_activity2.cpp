@@ -1833,7 +1833,7 @@ long int TActivity::SurfaceActivityCoeff(long int jb, long int je, long int,
         if (std::isfinite(primary) && primary > 1e-15)
           return primary;
         if (std::isfinite(fallback) && fallback > 1e-15) {
-          gems_logger->warn(
+          gems_logger->debug(
               "{}: missing/zero primary site density GamC={}; using fallback "
               "density={} (ka={} ist={} j={})",
               isotherm_name, primary, fallback, ka, ist, j);
