@@ -2177,6 +2177,38 @@ public:
     zeff_mode = Get_ZeffMode(ka);
   }
 
+  /// Set optional W-18 pore-confined Donnan volume coupling for sorption phase ka:
+  /// max_pore_frac > 0 caps XdlD (diffuse/Donnan layer thickness) by f_Don_max * Vw / area;
+  /// max_pore_frac <= 0 disables coupling (default 0). n_debye > 0 overrides PB d_ex
+  /// with n_debye * lambda_D before capping (<= 0 caps the PB d_ex thickness directly).
+  inline void Set_DonnanPoreFrac(const double max_pore_frac, const long int ka,
+                                 const double n_debye = 0.0) {
+    if (pmm && pmm->SorMc && ka >= 0 && ka < pmm->FIa) {
+      const long int k = pmm->FIs - pmm->FIa + ka;
+      if (k >= 0 && k < pmm->FIs) {
+        pmm->SorMc[k * 16 + 10] = max_pore_frac;
+        pmm->SorMc[k * 16 + 15] = n_debye;
+        load_thermodynamic_data = false;
+      }
+    }
+  }
+  inline double Get_DonnanPoreFrac(const long int ka) const {
+    if (pmm && pmm->SorMc && ka >= 0 && ka < pmm->FIa) {
+      const long int k = pmm->FIs - pmm->FIa + ka;
+      if (k >= 0 && k < pmm->FIs)
+        return pmm->SorMc[k * 16 + 10];
+    }
+    return 0.0;
+  }
+  inline double Get_DonnanDebyeMult(const long int ka) const {
+    if (pmm && pmm->SorMc && ka >= 0 && ka < pmm->FIa) {
+      const long int k = pmm->FIs - pmm->FIa + ka;
+      if (k >= 0 && k < pmm->FIs)
+        return pmm->SorMc[k * 16 + 15];
+    }
+    return 0.0;
+  }
+
   /// Set the SACT model code for ist surface type on ka sorption phase
   /// (for no-site-balance sorption phases only)
   inline void Set_SACT_code(const char sact_code, const long int ka,
@@ -2286,6 +2318,18 @@ public:
                        const long int ist) const {
     h_dl_val = Get_h_dl(ka, ist);
   }
+
+  /// W-18: Evaluate pore-confined Donnan layer thickness (nm) for sorption phase
+  /// ka, domain ist using current ionic strength, Debye length, and FVOL[0].
+  double Calc_DonnanThickness_nm(const long int ka, const long int ist,
+                                 const double n_debye = 2.0,
+                                 const double max_pore_frac = 1.0) const;
+
+  /// W-18: Evaluate pore-confined Donnan volume (m3) for sorption phase ka,
+  /// domain ist: V_D = mass * SSA * f_SA * Calc_DonnanThickness_nm * 1e-9.
+  double Calc_DonnanVolume_m3(const long int ka, const long int ist,
+                              const double n_debye = 2.0,
+                              const double max_pore_frac = 1.0) const;
 
   /// Get h_spz - Effective thickness of 0- to slip plane EIL layer, nm on
   /// surface type ist on sorption phase ka

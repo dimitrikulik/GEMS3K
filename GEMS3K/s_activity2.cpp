@@ -1002,10 +1002,25 @@ long int TActivity::GouyChapman(long int, long int, long int k) {
         emr.sld02; // Effective thickness of 0-2 B EIL layer, nm
     act.XdlC[ka][ist] =
         emr.sld0d; // Effective thickness of 0-d C EIL layer, nm
-    act.XdlD[ka][ist] =
-        (emr.dlth > 0.0)
-            ? emr.dlth
-            : calc_diffuse_exclusion_nm(emr.psid, debye_m, Zeff); // W-18: d_ex / Debye length (nm)
+    double xdl_d = (emr.dlth > 0.0)
+                       ? emr.dlth
+                       : calc_diffuse_exclusion_nm(emr.psid, debye_m, Zeff);
+    if (eil_code != SC_NEM && eil_code != SC_CCM && act.SorMc && k >= 0 &&
+        k < act.FIs) {
+      const double f_don_max = act.SorMc[k * 16 + 10];
+      const double n_deb = act.SorMc[k * 16 + 15];
+      if (std::isfinite(f_don_max) && f_don_max > 0.0) {
+        if (std::isfinite(n_deb) && n_deb > 0.0) {
+          xdl_d = calc_donnan_thickness_nm(k, ka, ist, debye_m, n_deb,
+                                           f_don_max);
+        } else if (debye_m > 0.0) {
+          const double n_equiv = xdl_d / (debye_m * 1.0e9);
+          xdl_d = calc_donnan_thickness_nm(k, ka, ist, debye_m, n_equiv,
+                                           f_don_max);
+        }
+      }
+    }
+    act.XdlD[ka][ist] = xdl_d; // W-18: d_ex / pore-confined Donnan / Debye length (nm)
     if (act.XdlZ)
       act.XdlZ[ka][ist] =
           (eil_code == SC_NEM || eil_code == SC_CCM)
@@ -1127,6 +1142,30 @@ double TActivity::calc_diffuse_exclusion_nm(double psi_d, double debye_m,
   if (arg < 1.0e-6)
     return debye_nm;
   return 2.0 * debye_nm * (1.0 - std::exp(-std::min(arg, 50.0)));
+}
+
+// W-18: Effective Donnan layer thickness (nm) for domain (k, ka, ist), capped
+// by available aqueous volume act.FVOL[0] (cm3 = 1e-6 m3).
+double TActivity::calc_donnan_thickness_nm(long int k, long int ka,
+                                           long int ist, double debye_m,
+                                           double n_debye,
+                                           double max_pore_frac) const {
+  if (!std::isfinite(debye_m) || debye_m <= 0.0 || k < 0 || k >= act.FIs ||
+      ka < 0 || ka >= act.FIa || ist < 0 || ist >= MNST)
+    return 0.0;
+  const double d_unconf_nm = std::max(0.0, n_debye) * debye_m * 1.0e9;
+  const double mass_g = (act.FWGTS && act.FWGTS[k] > 0.0)
+                            ? act.FWGTS[k]
+                            : ((act.FWGT && act.FWGT[k] > 0.0) ? act.FWGT[k] : 0.0);
+  const double f_area = (act.MASDT) ? act.MASDT[ka][ist][MSDT_FSUTSA] : 1.0;
+  const double aalp = (act.Aalp) ? act.Aalp[k] : 0.0;
+  const double area_m2 = mass_g * aalp * f_area;
+  const double Vw_m3 = (act.FVOL && act.FVOL[0] > 0.0) ? act.FVOL[0] * 1.0e-6 : 0.0;
+  if (area_m2 <= 1.0e-18 || Vw_m3 <= 0.0 || !std::isfinite(max_pore_frac) ||
+      max_pore_frac <= 0.0)
+    return d_unconf_nm;
+  const double d_pore_cap_nm = (max_pore_frac * Vw_m3 / area_m2) * 1.0e9;
+  return std::min(d_unconf_nm, d_pore_cap_nm);
 }
 
 // Calculates capacitance density of the diffuse layer from ionic strength I

@@ -1075,6 +1075,9 @@ protected:
   double calc_stern_thickness_nm(double C, double eps_stern = 10.0) const;
   double calc_diffuse_exclusion_nm(double psi_d, double debye_m,
                                    double z_eff = 1.0) const;
+  double calc_donnan_thickness_nm(long int k, long int ka, long int ist,
+                                  double debye_m, double n_debye = 2.0,
+                                  double max_pore_frac = 1.0) const;
   double calc_cap_d_from_sigma_d(double sigma_d, double I,
                                  double z_eff = 1.0) const;
   double calc_psi_d_from_sigma_d(double sigma_d, double I, double z_eff) const;

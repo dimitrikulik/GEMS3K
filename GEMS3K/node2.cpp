@@ -1490,4 +1490,40 @@ void TNode::Set_SSA_ka(const double SSA_val, const long int ka) {
   }
 }
 
+double TNode::Calc_DonnanThickness_nm(const long int ka, const long int ist,
+                                      const double n_debye,
+                                      const double max_pore_frac) const {
+  if (!pmm || !multi_ptr() || ka < 0 || ka >= pmm->FIa || ist < 0 ||
+      ist >= MNST)
+    return 0.0;
+  const long int k = ka2k(ka);
+  if (k < 0 || k >= pmm->FIs)
+    return 0.0;
+  const double debye_m = multi_ptr()->calc_debye_length(pmm->IC);
+  return multi_ptr()->calc_donnan_thickness_nm(k, ka, ist, debye_m, n_debye,
+                                               max_pore_frac);
+}
+
+double TNode::Calc_DonnanVolume_m3(const long int ka, const long int ist,
+                                   const double n_debye,
+                                   const double max_pore_frac) const {
+  if (!pmm || !multi_ptr() || ka < 0 || ka >= pmm->FIa || ist < 0 ||
+      ist >= MNST)
+    return 0.0;
+  const long int k = ka2k(ka);
+  if (k < 0 || k >= pmm->FIs)
+    return 0.0;
+  const double d_nm = Calc_DonnanThickness_nm(ka, ist, n_debye, max_pore_frac);
+  const double mass_g =
+      (pmm->FWGTS && pmm->FWGTS[k] > 0.0)
+          ? pmm->FWGTS[k]
+          : ((pmm->FWGT && pmm->FWGT[k] > 0.0) ? pmm->FWGT[k] : 0.0);
+  const double f_area = (pmm->MASDT) ? pmm->MASDT[ka][ist][MSDT_FSUTSA] : 1.0;
+  const double aalp = (pmm->Aalp) ? pmm->Aalp[k] : 0.0;
+  const double area_m2 = mass_g * aalp * f_area;
+  if (d_nm <= 0.0 || area_m2 <= 0.0)
+    return 0.0;
+  return area_m2 * (d_nm * 1.0e-9);
+}
+
 //-----------------------End of node2.cpp--------------------------

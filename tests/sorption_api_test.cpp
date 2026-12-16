@@ -507,6 +507,8 @@ public:
 };
 
 struct TestMultiAccess : public TMultiBase {
+  using TMultiBase::calc_debye_length;
+  using TMultiBase::pm;
   using TMultiBase::CalculateActivityCoefficients;
   using TMultiBase::CalculateConcentrations;
   using TMultiBase::compute_bsm;
@@ -1484,6 +1486,84 @@ void test_syseq_restore_and_falp_parity() {
       "ClaySorp Mont2tlNi01 (PH_SORPTION)");
 }
 
+void test_donnan_pore_volume_coupling() {
+  const std::filesystem::path data_dir(GEMS3K_GIBBSITE_DATA_DIR);
+  const std::filesystem::path lst_path = data_dir / "Gibbsite-dat.lst";
+
+  TestNode node_base;
+  check_cond(node_base.GEM_init(lst_path.string().c_str()) == 0,
+             "Donnan base GEM_init returned 0");
+  const long int ka = node_base.k2ka("Gibbsite_an");
+  check_cond(ka == 0, "Donnan test Gibbsite_an ka == 0");
+  check_near(node_base.Get_DonnanPoreFrac(ka), 0.0, kTol,
+             "Default DonnanPoreFrac == 0 (disabled)");
+  node_base.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  check_cond(node_base.GEM_run(false) == OK_GEM_AIA ||
+                 node_base.GEM_run(false) == OK_GEM_SIA,
+             "Donnan baseline GEM_run converged");
+  const double xdld_default = node_base.Get_h_dl(ka, 0);
+  check_cond(xdld_default > 0.0, "Default XdlD > 0");
+
+  // Dilute check: Calc_DonnanThickness_nm(2*lambda_D) matches unbound 2*lambda_D
+  const double lambda_nm =
+      static_cast<const TestMultiAccess *>(node_base.multi_ptr())
+          ->calc_debye_length(node_base.pCNode()->IC) *
+      1.0e9;
+  const double d_dilute = node_base.Calc_DonnanThickness_nm(ka, 0, 2.0, 1.0);
+  check_near(d_dilute, 2.0 * lambda_nm, 1e-6,
+             "Dilute Calc_DonnanThickness_nm == 2 * lambda_D");
+  const double vd_dilute = node_base.Calc_DonnanVolume_m3(ka, 0, 2.0, 1.0);
+  const double area_m2 =
+      node_base.Get_Mass_s(node_base.ka2k(ka)) * node_base.Get_SSA_ka(ka) *
+      node_base.Get_fAsurt(ka, 0);
+  check_near(vd_dilute, area_m2 * (d_dilute * 1.0e-9), 1e-12,
+             "Dilute Calc_DonnanVolume_m3 == area * d_nm * 1e-9");
+
+  // Tight pore-fraction limit (e.g. f_Don_max = 1e-4): collapses smoothly onto
+  // d_half = f_Don_max * Vw / area
+  const double vw_m3 =
+      static_cast<const TestMultiAccess *>(node_base.multi_ptr())->pm.FVOL[0] *
+      1.0e-6;
+  const double tiny_frac = 1.0e-4;
+  const double expected_cap_nm = (tiny_frac * vw_m3 / area_m2) * 1.0e9;
+  const double d_capped =
+      node_base.Calc_DonnanThickness_nm(ka, 0, 2.0, tiny_frac);
+  check_near(d_capped, expected_cap_nm, 1e-9,
+             "Pore-confined Calc_DonnanThickness_nm collapses onto d_half");
+  check_near(node_base.Calc_DonnanVolume_m3(ka, 0, 2.0, tiny_frac),
+             tiny_frac * vw_m3, 1e-12,
+             "Pore-confined Calc_DonnanVolume_m3 == f_Don_max * Vw");
+
+  // Activate Set_DonnanPoreFrac on a fresh run and verify XdlD follows
+  TestNode node_coupled;
+  check_cond(node_coupled.GEM_init(lst_path.string().c_str()) == 0,
+             "Donnan coupled GEM_init returned 0");
+  node_coupled.Set_DonnanPoreFrac(tiny_frac, ka, 2.0);
+  check_near(node_coupled.Get_DonnanPoreFrac(ka), tiny_frac, kTol,
+             "Get_DonnanPoreFrac round-trip");
+  check_near(node_coupled.Get_DonnanDebyeMult(ka), 2.0, kTol,
+             "Get_DonnanDebyeMult round-trip");
+  node_coupled.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  const long int rc_c = node_coupled.GEM_run(false);
+  check_cond(rc_c == OK_GEM_AIA || rc_c == OK_GEM_SIA,
+             "Donnan coupled GEM_run converged");
+  check_near(node_coupled.Get_h_dl(ka, 0), expected_cap_nm, 1e-4,
+             "Activated Set_DonnanPoreFrac updates XdlD after GEM_run");
+
+  // Disabling resets XdlD back to exact PB exclusion thickness
+  node_coupled.Set_DonnanPoreFrac(0.0, ka, 0.0);
+  node_coupled.pCNode()->NodeStatusCH = NEED_GEM_AIA;
+  check_cond(node_coupled.GEM_run(false) == OK_GEM_AIA ||
+                 node_coupled.GEM_run(false) == OK_GEM_SIA,
+             "Donnan disabled GEM_run converged");
+  check_near(node_coupled.Get_h_dl(ka, 0), xdld_default, 1e-9,
+             "Disabled DonnanPoreFrac restores baseline XdlD");
+
+  std::cout << "sorption_api_test passed W-18 pore-confined Donnan checks "
+            << "(d_dilute=" << d_dilute << " nm, d_cap=" << expected_cap_nm
+            << " nm)\n";
+}
+
 } // namespace
 
 int main() {
@@ -1494,6 +1574,7 @@ int main() {
     test_tce_spillover();
     test_zero_nfsp_and_optimize_step_guards();
     test_syseq_restore_and_falp_parity();
+    test_donnan_pore_volume_coupling();
   } catch (const std::exception &ex) {
     std::cerr << "sorption_api_test FAILED: " << ex.what() << '\n';
     return 1;
