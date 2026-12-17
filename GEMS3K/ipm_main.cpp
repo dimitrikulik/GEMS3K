@@ -34,8 +34,11 @@
 #include "kinetics.h"
 #include "ms_multi.h"
 #include "v_service.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <sstream>
+#include <vector>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 // Thread-safe logger to stdout with colors
@@ -839,10 +842,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
   for (IT1 = 0; IT1 < pa_p->DP; IT1++, pm.ITF++) {
     // get size of task
     pm.NR = pm.N;
-    if (pm.LO) {
-      if (pm.YF[0] < pm.DSM && pm.YFA[0] < pm.XwMinM) // fixed 30.08.2009 DK
-        pm.NR = pm.N - 1;
-    }
+    if (shouldDeactivateChargeBalance())
+      pm.NR = pm.N - 1;
     N = pm.NR;
     // Calculation of mass-balance residuals in IPM
     MassBalanceResiduals(pm.N, pm.L, pm.A, pm.Y, pm.B, pm.C);
@@ -890,34 +891,128 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
     // Assembling and solving the system of linearized equations
     sRet = MakeAndSolveSystemOfLinearEquations(N, true);
 
-    if (sRet == 1) // error: no SLE solution!
-    {
-      iRet = 1;
-      std::string buf = "(EFD(" + std::to_string(WhereCalledFrom) + ")";
-      buf += "Degeneration in R matrix (fault in SLE solver).\n"
-             "Mass balance cannot be improved, not possible to proceed.";
-      setErrorMessage(5, "E05IPM: Mass Balance Refinement: ", buf.c_str());
-      gems_logger->warn(buf);
-    } else
-      iRet = 0; // reset: matrix was singular in a previous iteration but
-                // recovered — stale Uefd was used for MU descent direction in
-                // the failed iteration, subsequent iterations may succeed as Y
-                // evolves away from singularity
-
-    // SOLVED: solution of linear matrix has been obtained
-    //          pm.PCI = calcDikin( N, true);
-    /*pmp_PCI =*/DikinsCriterion(N,
-                                 true); // calc of MU values and Dikin criterion
-
-    LM = StepSizeEstimate(
-        true); // Estimation of the MBR() iteration step size LM
+    if (sRet == 1) {
+      // Singular quadratic-weight normal equations: try linear-weight Tikhonov recovery first
+      const double lambdas[3] = {1e-12, 1e-9, 1e-6};
+      for (int li = 0; li < 3; ++li) {
+        if (solveMBRWithRegularization(N, true, lambdas[li]) == 0) {
+          DikinsCriterion(N, true);
+          const double lm_try = StepSizeEstimate(true);
+          if (lm_try >= 1e-6) {
+            sRet = 0;
+            LM = lm_try;
+            break;
+          }
+        }
+      }
+      if (sRet == 1) {
+        iRet = 1;
+        std::string buf = "(EFD(" + std::to_string(WhereCalledFrom) + ")";
+        buf += "Degeneration in R matrix (fault in SLE solver).\n"
+               "Mass balance cannot be improved, not possible to proceed.";
+        setErrorMessage(5, "E05IPM: Mass Balance Refinement: ", buf.c_str());
+        gems_logger->warn(buf);
+        DikinsCriterion(N, true);
+        LM = StepSizeEstimate(true);
+      } else {
+        iRet = 0;
+      }
+    } else {
+      iRet = 0; // matrix solved cleanly
+      DikinsCriterion(N, true);
+      LM = StepSizeEstimate(true);
+      if (LM < 1e-6) {
+        const double lambdas[3] = {1e-12, 1e-9, 1e-6};
+        for (int li = 0; li < 3; ++li) {
+          if (solveMBRWithRegularization(N, true, lambdas[li]) == 0) {
+            DikinsCriterion(N, true);
+            const double lm_try = StepSizeEstimate(true);
+            if (lm_try >= 1e-6) {
+              LM = lm_try;
+              gems_logger->debug(
+                  "MBR({}): recovered step size LM={:.3e} via regularized "
+                  "linear-weight solve (lambda={:.1e}) at IT1={}",
+                  WhereCalledFrom, LM, lambdas[li], IT1);
+              break;
+            }
+          }
+        }
+      }
+    }
 
     if (LM < 1e-6) // SD 1e-6 was
     {              // Experimental
       iRet = 3;
-      std::string buf = "(MBR(" + std::to_string(WhereCalledFrom);
-      buf += ")): Too small LM step size - cannot converge (check Pa_DG?)";
-      setErrorMessage(3, "E03IPM: Mass Balance Refinement", buf.c_str());
+      // Identify exact limiting DC and top failing ICs for actionable diagnostics
+      long int j_lim = -1;
+      double lm_min = 1e300;
+      for (long int jj = 0; jj < pm.L; ++jj) {
+        const double mu = pm.MU[jj];
+        if ((pm.RLC[jj] == NO_LIM || pm.RLC[jj] == LOWER_LIM ||
+             pm.RLC[jj] == BOTH_LIM) &&
+            mu < 0.0 && fabs(mu) > pm.lowPosNum) {
+          const double lm_cand = -(pm.Y[jj] - pm.DLL[jj]) / mu;
+          if (lm_cand < lm_min) {
+            lm_min = lm_cand;
+            j_lim = jj;
+          }
+        }
+        if ((pm.RLC[jj] == UPPER_LIM || pm.RLC[jj] == BOTH_LIM) &&
+            mu > pm.lowPosNum) {
+          const double lm_cand = (pm.DUL[jj] - pm.Y[jj]) / mu;
+          if (lm_cand < lm_min) {
+            lm_min = lm_cand;
+            j_lim = jj;
+          }
+        }
+      }
+      struct FailIC {
+        long int idx;
+        double abs_c;
+        double tol;
+      };
+      std::vector<FailIC> failing_ics;
+      double abs_cut = pm.DHBM;
+      if (pa_p->DT) {
+        const int exp_dt = abs(pa_p->DT);
+        abs_cut = (exp_dt < 2) ? pm.DHBM : pow(10., -static_cast<double>(exp_dt));
+      }
+      for (long int ii = 0; ii < pm.N - pm.E; ++ii) {
+        const double tol_i =
+            pa_p->DT ? std::min(abs_cut, pm.B[ii] * pm.DHBM)
+                     : (pm.B[ii] * pm.DHBM);
+        if (fabs(pm.C[ii]) > tol_i)
+          failing_ics.push_back({ii, fabs(pm.C[ii]), tol_i});
+      }
+      std::sort(failing_ics.begin(), failing_ics.end(),
+                [](const FailIC &x, const FailIC &y) {
+                  return x.abs_c > y.abs_c;
+                });
+
+      std::ostringstream oss;
+      oss << "(MBR(" << WhereCalledFrom
+          << ")): Too small LM step size - cannot converge (check Pa_DG?); LM="
+          << LM;
+      if (j_lim >= 0) {
+        oss << "; limiting DC=" << char_array_to_string(pm.SM[j_lim], MAXDCNAME)
+            << " (Y=" << pm.Y[j_lim] << ", DLL=" << pm.DLL[j_lim]
+            << ", DUL=" << pm.DUL[j_lim] << ", MU=" << pm.MU[j_lim] << ")";
+      }
+      if (pm.PHC && pm.PHC[0] == PH_AQUEL && pm.Y[pm.LO] <= pm.XwMinM) {
+        oss << "; aq_gen at dry-out (Y[LO]=" << pm.Y[pm.LO] << ")";
+      }
+      if (!failing_ics.empty()) {
+        oss << "; failing ICs:";
+        const size_t n_show = std::min<size_t>(3, failing_ics.size());
+        for (size_t idx = 0; idx < n_show; ++idx) {
+          const auto &f = failing_ics[idx];
+          oss << " " << char_array_to_string(pm.SB[f.idx], MAXICNAME)
+              << "(B=" << pm.B[f.idx] << ",C=" << pm.C[f.idx]
+              << ",tol=" << f.tol << ",Uefd=" << pm.Uefd[f.idx] << ")";
+        }
+      }
+      setErrorMessage(3, "E03IPM: Mass Balance Refinement",
+                      oss.str().c_str());
       break;
     }
     if (LM > 1.)
@@ -1062,6 +1157,7 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
     resetEDLPotentialState();
     resetSACTRelaxState();
     resetSublatRelaxState();
+    resetAqRelaxState();
   } else {
     edl_psi_state.last_it = -999;
     edl_psi_state.max_psi_lag = 0.0;
@@ -1069,6 +1165,7 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
     sact_relax_state.max_lag = 0.0;
     sublat_relax_state.last_it = -999;
     sublat_relax_state.max_lag = 0.0;
+    resetAqRelaxState();
   }
   status = 0;
   if (pm.FIs)
@@ -1091,11 +1188,8 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
   for (IT1 = 0; IT1 < pa_p->IIM; IT1++, pm.IT++, pm.ITG++) {
     StatusDivg = false;
     pm.NR = pm.N;
-    if (pm.LO) // water-solvent is present
-    {
-      if (pm.YF[0] < pm.DSM && pm.Y[pm.LO] < pm.XwMinM) // fixed 30.08.2009 DK
-        pm.NR = pm.N - 1;
-    }
+    if (shouldDeactivateChargeBalance())
+      pm.NR = pm.N - 1;
     N = pm.NR;
 
 #ifdef GEMITERTRACE
@@ -1183,11 +1277,21 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
       pm.logCDvalues[i] = pm.logCDvalues[i - 1];
     pm.logCDvalues[0] = log(pm.PCI); // updating CD sampler array
 
-    if (pm.PHC[0] == PH_AQUEL &&
-        (pm.XF[0] < pm.DSM || pm.X[pm.LO] <= pm.XwMinM)) // fixed 28.04.2010 DK
-    {
-      pm.XF[0] = 0.; // elimination of aqueous phase if too little amount
-      pm.XFA[0] = 0.;
+    if (pm.PHC[0] == PH_AQUEL) {
+      if (pm.XF[0] < pm.DSM) {
+        pm.XF[0] = 0.; // elimination of aqueous phase if too little amount
+        pm.XFA[0] = 0.;
+        for (long int jj = 0; jj < pm.L1[0]; ++jj) {
+          pm.X[jj] = 0.;
+          pm.lnGam[jj] = 0.;
+        }
+      } else if (pm.X[pm.LO] <= pm.XwMinM) {
+        // Water below cutoff while solutes remain >= DSM: keep XF[0] and X[j]
+        // intact so PrimalChemicalPotentials() (+101 RT penalty matching GX())
+        // drains solutes smoothly into gas/solids without breaking mass balance.
+        for (long int jj = 0; jj < pm.L1[0]; ++jj)
+          pm.lnGam[jj] = 0.;
+      }
     }
 
     // Main IPM iteration done
@@ -1281,7 +1385,8 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
 
     if (pm.PCI <= pm.DXM && edl_converged && sublat_converged &&
         edl_psi_state.max_psi_lag <= 1e-4 &&
-        sact_relax_state.max_lag <= 5e-3) // Dikin + EDL + SACT + sublattice self-consistency!
+        sact_relax_state.max_lag <= 5e-3 &&
+        aq_relax_state.max_lag <= 1e-3) // Dikin + EDL + SACT + sublattice + aq self-consistency!
       goto CONVERGED;
     if (nCNud > 0L &&
         (IT1 >= cnr - 2 && IT1 >= 2)) // finish here because u vector diverges
@@ -1297,7 +1402,10 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
         " (more than Pa_IIM iterations done; PCI=" +
         std::to_string(pm.PCI) + ", edl_psi_lag=" +
         std::to_string(edl_psi_state.max_psi_lag) +
-        ", edl_pci=" + std::to_string(last_edl_pci) + ");\n";
+        ", edl_pci=" + std::to_string(last_edl_pci);
+    if (aq_relax_state.max_lag > 0.0)
+      e06 += ", aq_lag=" + std::to_string(aq_relax_state.max_lag);
+    e06 += ");\n";
     setErrorMessage(6, "E06IPM: IPM Main Descent: ", e06.c_str());
   }
   return 2L; // bad convergence - too many IPM iterations or deterioration of
@@ -1411,11 +1519,16 @@ double TMultiBase::OptimizeStepSize(double LM) {
         }
       }
       const bool has_sublat = hasActiveSublatticeSS();
-      if (!has_sact_phase && (hasActiveEDLSorption() || has_sublat) &&
-          (B > C || has_sublat)) {
+      const bool has_aq_relax = aq_relax_state.active;
+      if (!has_sact_phase &&
+          (hasActiveEDLSorption() || has_sublat || has_aq_relax) &&
+          (B > C || has_sublat || has_aq_relax)) {
         double lo = A;
-        const double max_hi = has_sublat ? 1.0 : 2.0;
-        double hi = std::min({B, 0.95 * LM, max_hi});
+        double hi = std::min(B, 0.95 * LM);
+        if (has_sublat)
+          hi = std::min(hi, 1.0);
+        else if (hasActiveEDLSorption() || has_aq_relax)
+          hi = std::min(hi, 2.0);
         if (hi > lo) {
           auto eval_dG = [&](double lam) {
             return has_sublat ? DirectionalDerivativeGX_Sublat(lam)
@@ -1426,8 +1539,10 @@ double TMultiBase::OptimizeStepSize(double LM) {
             double d_hi = eval_dG(hi);
             if (d_hi <= 0.0)
               return hi;
-            for (int it_b = 0;
-                 it_b < 14 && (hi - lo) > 1e-3 * std::max(1.0, hi); ++it_b) {
+            const int max_b_it = has_aq_relax ? 20 : 14;
+            const double b_tol =
+                (has_aq_relax ? 1e-4 : 1e-3) * std::max(1.0, hi);
+            for (int it_b = 0; it_b < max_b_it && (hi - lo) > b_tol; ++it_b) {
               const double mid = 0.5 * (lo + hi);
               const double d_mid = eval_dG(mid);
               if (d_mid < 0.0)
@@ -1736,6 +1851,152 @@ static double InverseIterationMinEig(Decomp &decomp, long int N, int iters) {
 }
 #endif // GEMS3K_BENCHMARK_DIAGNOSTICS
 
+bool TMultiBase::shouldDeactivateChargeBalance() const {
+  if (!pm.LO || !pm.E)
+    return false;
+  if (pm.YF[0] < pm.DSM)
+    return true;
+  if (pm.YFA[0] <= pm.XwMinM && pm.Y[pm.LO] <= pm.XwMinM) {
+    double sum_charged = 0.0;
+    const long int iZ = pm.N - 1;
+    for (long int jj = 0; jj < pm.L; ++jj) {
+      if (pm.Y[jj] > 0.0 && fabs(pm.A[jj * pm.N + iZ]) > 1e-12)
+        sum_charged += pm.Y[jj];
+    }
+    if (sum_charged < pm.DSM)
+      return true;
+  }
+  return false;
+}
+
+static void assembleNormalEquations(const MULTI &pm, const long int *arrL,
+                                    const long int *arrAN,
+                                    const BASE_PARAM *pa_p, long int N,
+                                    bool initAppr, double *AA, double *BB) {
+  const long int Na = pm.N;
+  for (long int kk = 0; kk < N; kk++)
+    for (long int ii = 0; ii < N; ii++)
+      (*(AA + (ii) + (kk)*N)) = 0.;
+
+  for (long int jj = 0; jj < pm.L; jj++) {
+    if (pm.Y[jj] > min(pm.lowPosNum, pm.DcMinM)) {
+      for (long int k = arrL[jj]; k < arrL[jj + 1]; k++)
+        for (long int i = arrL[jj]; i < arrL[jj + 1]; i++) {
+          const long int ii = arrAN[i];
+          const long int kk = arrAN[k];
+          if (ii >= N || kk >= N)
+            continue;
+          (*(AA + (ii) + (kk)*N)) +=
+              (*(pm.A + (ii) + (jj)*Na)) * (*(pm.A + (kk) + (jj)*Na)) * pm.W[jj];
+        }
+    }
+  }
+
+  if (initAppr) {
+    for (long int ii = 0; ii < N; ii++)
+      BB[ii] = pm.C[ii];
+
+    // Decouple ICs that already satisfy their mass-balance tolerance AND have
+    // negligible free sensitivity (e.g., all major Si solids kinetically pinned)
+    // so they cannot destabilize LU/Cholesky with extreme spurious Uefd values.
+    double max_diag = 0.0;
+    for (long int ii = 0; ii < N; ++ii)
+      max_diag = std::max(max_diag, AA[ii + ii * N]);
+
+    double AbsMbCutoff = pm.DHBM;
+    if (pa_p && pa_p->DT) {
+      const int AbsMbAccExp = abs(pa_p->DT);
+      if (AbsMbAccExp >= 2)
+        AbsMbCutoff = pow(10., -static_cast<double>(AbsMbAccExp));
+    }
+
+    for (long int ii = 0; ii < N; ++ii) {
+      double tol_i;
+      if (pm.E && ii == pm.N - 1) {
+        tol_i = pm.DSM;
+      } else {
+        tol_i = (pa_p && pa_p->DT)
+                    ? std::min(AbsMbCutoff, pm.B[ii] * pm.DHBM)
+                    : (pm.B[ii] * pm.DHBM);
+      }
+      const double diag = AA[ii + ii * N];
+      if (fabs(BB[ii]) <= tol_i &&
+          (diag <= 0.0 || sqrt(diag) < 1e-2 * fabs(BB[ii]) ||
+           (max_diag > 0.0 && diag < 1e-28 * max_diag &&
+            sqrt(diag) < 1e-2 * tol_i))) {
+        for (long int kk2 = 0; kk2 < N; ++kk2) {
+          AA[ii + kk2 * N] = 0.0;
+          AA[kk2 + ii * N] = 0.0;
+        }
+        AA[ii + ii * N] = 1.0;
+        BB[ii] = 0.0;
+      }
+    }
+  } else {
+    for (long int ii = 0; ii < N; ii++)
+      BB[ii] = 0.;
+    for (long int jj = 0; jj < pm.L; jj++)
+      if (pm.Y[jj] > min(pm.lowPosNum, pm.DcMinM))
+        for (long int i = arrL[jj]; i < arrL[jj + 1]; i++) {
+          const long int ii = arrAN[i];
+          if (ii >= N)
+            continue;
+          BB[ii] += pm.F[jj] * (*(pm.A + (ii) + (jj)*Na)) * pm.W[jj];
+        }
+  }
+}
+
+long int TMultiBase::solveMBRWithRegularization(long int N, bool useLinearWeights,
+                                                double lambda) {
+  WeightMultipliers(!useLinearWeights);
+  Alloc_A_B(N);
+  assembleNormalEquations(pm, arrL, arrAN, base_param(), N, true, AA, BB);
+
+  Array2D<double> M(N, N, 0.0);
+  Array1D<double> rhs(N, 0.0);
+  std::vector<double> d(static_cast<size_t>(N), 1.0);
+  for (long int i = 0; i < N; ++i) {
+    const double diag = AA[i + i * N];
+    d[static_cast<size_t>(i)] = (diag > 1e-300) ? sqrt(diag) : 1.0;
+  }
+  for (long int i = 0; i < N; ++i) {
+    const double diag = AA[i + i * N];
+    rhs[(int)i] =
+        (diag > 1e-300) ? (BB[i] / d[static_cast<size_t>(i)]) : 0.0;
+    for (long int k = 0; k < N; ++k) {
+      if (i == k) {
+        M[(int)i][(int)k] = ((diag > 1e-300) ? 1.0 : 0.0) + lambda;
+      } else if (diag > 1e-300 && AA[k + k * N] > 1e-300) {
+        M[(int)i][(int)k] =
+            AA[i + k * N] /
+            (d[static_cast<size_t>(i)] * d[static_cast<size_t>(k)]);
+      } else {
+        M[(int)i][(int)k] = 0.0;
+      }
+    }
+  }
+
+  JAMA::Cholesky<double> chol(M);
+  Array1D<double> y;
+  if (chol.is_spd()) {
+    y = chol.solve(rhs);
+  } else {
+    JAMA::LU<double> lu(M);
+    if (!lu.isNonsingular())
+      return 1;
+    y = lu.solve(rhs);
+  }
+  for (long int i = 0; i < N; ++i) {
+    const double diag = AA[i + i * N];
+    const double val =
+        (diag > 1e-300) ? (y[(int)i] / d[static_cast<size_t>(i)]) : 0.0;
+    if (!std::isfinite(val))
+      return 1;
+    pm.Uefd[i] = val;
+  }
+  return 0;
+}
+
 //- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 /// Make and Solve a system of linear equations to find the dual vector
 /// approximation using a method of Cholesky Decomposition. Good if a
@@ -1758,42 +2019,9 @@ long int TMultiBase::MakeAndSolveSystemOfLinearEquations(long int N,
   pm.SolveCallCount++;
 #endif
 
-  long int ii, i, jj, kk, k, Na = pm.N;
+  long int ii, kk;
   Alloc_A_B(N);
-
-  // Making the matrix of IPM linear equations
-  for (kk = 0; kk < N; kk++)
-    for (ii = 0; ii < N; ii++)
-      (*(AA + (ii) + (kk)*N)) = 0.;
-
-  for (jj = 0; jj < pm.L; jj++) {
-    if (pm.Y[jj] > min(pm.lowPosNum, pm.DcMinM)) {
-      for (k = arrL[jj]; k < arrL[jj + 1]; k++)
-        for (i = arrL[jj]; i < arrL[jj + 1]; i++) {
-          ii = arrAN[i];
-          kk = arrAN[k];
-          if (ii >= N || kk >= N)
-            continue;
-          (*(AA + (ii) + (kk)*N)) += a(jj, ii) * a(jj, kk) * pm.W[jj];
-        }
-    }
-  }
-
-  if (initAppr)
-    for (ii = 0; ii < N; ii++)
-      BB[ii] = pm.C[ii];
-  else {
-    for (ii = 0; ii < N; ii++)
-      BB[ii] = 0.;
-    for (jj = 0; jj < pm.L; jj++)
-      if (pm.Y[jj] > min(pm.lowPosNum, pm.DcMinM))
-        for (i = arrL[jj]; i < arrL[jj + 1]; i++) {
-          ii = arrAN[i];
-          if (ii >= N)
-            continue;
-          BB[ii] += pm.F[jj] * a(jj, ii) * pm.W[jj];
-        }
-  }
+  assembleNormalEquations(pm, arrL, arrAN, base_param(), N, initAppr, AA, BB);
 
 #ifndef PGf90
   Array2D<double> A(N, N, AA);

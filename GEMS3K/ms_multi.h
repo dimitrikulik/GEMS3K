@@ -985,6 +985,21 @@ protected:
     double max_lag = 0.0;
     double omega_sys = 1.0;
   } sublat_relax_state;
+
+  // Adaptive aqueous activity-coefficient under-relaxation state during IPM
+  // (prevents 2-cycle limit oscillations at extreme ionic strength / dry-out when Pa_AG=1, Pa_DGC=0)
+  struct AqRelaxState {
+    long int last_it = -999;
+    bool active = false;
+    double omega = 1.0;
+    double omega_eff = 1.0;
+    double max_lag = 0.0;
+    double prev_used_lo = 0.0;
+    double prev_res_lo = 0.0;
+    bool has_prev = false;
+    long int rev_streak = 0;
+    long int mono_streak = 0;
+  } aq_relax_state;
   void Alloc_uDD(long int newN);
   void Free_uDD();
   void Reset_uDD(long int cr, bool trace = false);
@@ -1134,6 +1149,7 @@ protected:
   bool phaseHasActiveEDL(long int k) const;
   void resetSACTRelaxState();
   void resetSublatRelaxState();
+  void resetAqRelaxState();
   bool phaseIsSublatticeSS(long int k) const;
   bool hasActiveSublatticeSS() const;
   double computeSublatticeSmoothingFactor() const;
@@ -1191,6 +1207,9 @@ protected:
   long int MetastabilityLagrangeMultiplier();
   void WeightMultipliers(bool square);
   long int MakeAndSolveSystemOfLinearEquations(long int N, bool initAppr);
+  bool shouldDeactivateChargeBalance() const;
+  long int solveMBRWithRegularization(long int N, bool useLinearWeights,
+                                      double lambda);
   double DikinsCriterion(long int N, bool initAppr);
   double StepSizeEstimate(bool initAppr);
   void Restore_Y_YF_Vectors();

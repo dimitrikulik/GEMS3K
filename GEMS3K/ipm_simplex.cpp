@@ -927,6 +927,7 @@ void TMultiBase::GEM_IPM_Init()
    resetEDLPotentialState();
    resetSACTRelaxState();
    resetSublatRelaxState();
+   resetAqRelaxState();
    int i,j,k;
 
    for( i=0; i<pm.N; i++ )

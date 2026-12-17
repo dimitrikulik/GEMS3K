@@ -30,3 +30,18 @@ target_compile_definitions(
 )
 
 add_test(NAME sorption_api_test COMMAND sorption_api_test)
+
+add_executable(dlime_dryout_test dlime_dryout_test.cpp)
+
+if(TARGET GEMS3K-static)
+    target_link_libraries(dlime_dryout_test PRIVATE GEMS3K-static)
+else()
+    target_link_libraries(dlime_dryout_test PRIVATE GEMS3K)
+endif()
+
+target_compile_definitions(
+    dlime_dryout_test
+    PRIVATE GEMS3K_DLIME_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/dlime"
+)
+
+add_test(NAME dlime_dryout_test COMMAND dlime_dryout_test)

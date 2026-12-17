@@ -27,7 +27,9 @@
 //-------------------------------------------------------------------
 //
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 #include "m_const_base.h"
 #include "ms_multi.h"
 #include "v_detail.h"
@@ -616,6 +618,10 @@ double TMultiBase::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
         sublat_relax_state.omega_sys < 0.999) {
       sf = sublat_relax_state.omega_sys;
     }
+    if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.FitVar[4] >= 0.0 &&
+        sf >= 0.999 && aq_relax_state.omega_eff < 0.999) {
+      sf = aq_relax_state.omega_eff;
+    }
     if (pm.X[j] > std::min(pm.lowPosNum, pm.DcMinM) && fabs(dF0) >= SmoSensT) {
       // Note: When sf >= 0.999 (Pa_DGC == 0), EDL potentials (XpsiA/B/C) are already
       // adaptively relaxed per plane in CalculateActivityCoefficients() so F0 stays
@@ -626,6 +632,13 @@ double TMultiBase::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
         pm.Wx && pm.Wx[j] > 1.0e-16 && pm.X[j] > pm.DcMinM * 100.0) {
       sublat_relax_state.max_lag =
           std::max(sublat_relax_state.max_lag, (1.0 - sf) * std::fabs(dF0));
+    }
+    if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.FitVar[4] >= 0.0 &&
+        sf < 0.999 && aq_relax_state.omega_eff < 0.999 &&
+        (j == pm.LO ||
+         pm.X[j] > std::max(pm.DcMinM * 100.0, pm.XF[0] * 1.0e-12))) {
+      aq_relax_state.max_lag =
+          std::max(aq_relax_state.max_lag, (1.0 - sf) * std::fabs(dF0));
     }
   }
   // Add smoothing in case of SATC application in sorption models?
@@ -682,13 +695,13 @@ void TMultiBase::PrimalChemicalPotentials(double F[], double Y[], double YF[],
   j = 0;
   for (k = 0; k < pm.FI; k++) { // loop over phases
     i = j + pm.L1[k];
-    //        if( YF[k] <= pm.lowPosNum*100. || ( pm.PHC[k] == PH_AQUEL &&
-    //        ( YF[k] <= TProfil::pm->pa.p.XwMin || Y[pm.LO] <= pm.lowPosNum*1e3
-    //        )))
+    NonLogTerm = 0.;
+    // Skip vanished phases, but keep aqueous phase active whenever YF[0] > DSM
+    // even if water Y[LO] <= XwMinM so remaining solutes retain valid +101 RT
+    // chemical potentials matching GX() and drain into gas/solids.
     if (pm.L1[k] == 1L && YF[k] < pm.PhMinM)
       goto NEXT_PHASE;
-    if (YF[k] <= pm.DSM ||
-        (pm.PHC[k] == PH_AQUEL && (YF[k] <= pm.DSM || Y[pm.LO] <= pm.XwMinM)))
+    if (YF[k] <= pm.DSM)
       goto NEXT_PHASE;
 
     pm.YFk = 0.0;
@@ -703,10 +716,14 @@ void TMultiBase::PrimalChemicalPotentials(double F[], double Y[], double YF[],
                       "  Yf= " + std::to_string(Yf)));
       //           Yf = pm.YFk;
     }
-    //        if( pm.YFk > pm.lowPosNum*10. )
-    if ((pm.PHC[k] == PH_AQUEL && pm.YFk >= pm.XwMinM) ||
-        (pm.PHC[k] == PH_SORPTION && pm.YFk >= pm.ScMinM) ||
-        (pm.PHC[k] == PH_POLYEL && pm.YFk >= pm.ScMinM)) {
+    if (pm.PHC[k] == PH_AQUEL && Y[pm.LO] <= pm.XwMinM) {
+      pm.logXw = -101.0;
+      NonLogTerm = 0.0;
+      pm.Yw = 0.0;
+      pm.aqsTail = 0.0;
+    } else if ((pm.PHC[k] == PH_AQUEL && pm.YFk >= pm.XwMinM) ||
+               (pm.PHC[k] == PH_SORPTION && pm.YFk >= pm.ScMinM) ||
+               (pm.PHC[k] == PH_POLYEL && pm.YFk >= pm.ScMinM)) {
       pm.logXw = log(pm.YFk);
 
       if (k >= pm.FIs || pm.sMod[k][SPHAS_TYP] != SM_AQPITZ) {
@@ -719,7 +736,7 @@ void TMultiBase::PrimalChemicalPotentials(double F[], double Y[], double YF[],
     if (pm.L1[k] > 1) {
       pm.logYFk = log(Yf);
     }
-    if (pm.PHC[k] == PH_AQUEL) { // ln moles of solvent in aqueous phase
+    if (pm.PHC[k] == PH_AQUEL && Y[pm.LO] > pm.XwMinM) {
       pm.Yw = pm.YFk;
       pm.aqsTail = NonLogTerm;
     }
@@ -1876,6 +1893,136 @@ void TMultiBase::StabilityIndexes(void) {
     YFk = pm.YF[k];
     StabIndex = 0.;
     fRestore = false;
+
+    // When aqueous phase is dry/eliminated (YFA[0] < XwMinM) and charge balance is
+    // active, u[Zz] is an arbitrary gauge when NR = N - 1. Find the unique
+    // electroneutral gauge shift delta_uZ in log-space before clamping so
+    // incipient ion estimates remain gauge-invariant without exp() overflow.
+    bool aq_dry_use_shift = false;
+    bool aq_dry_skip_charged = false;
+    double aq_dry_delta_uZ = 0.0;
+    if (k == 0 && pm.PHC[0] == PH_AQUEL && pm.YFA[0] < pm.XwMinM && pm.E &&
+        pm.Ls >= L1k && pm.EZ) {
+      struct DryAqIon {
+        double L;
+        double z;
+      };
+      std::vector<DryAqIon> ions;
+      ions.reserve(static_cast<size_t>(L1k));
+      bool has_pos = false, has_neg = false;
+      double m_pos = -1e300, m_neg = -1e300;
+      for (j = jb; j < jb + L1k; j++) {
+        const double zj = pm.EZ[j];
+        if (!noZero(zj))
+          continue;
+        double g = pm.Gamma[j];
+        if (YFk <= pm.DSM && pm.K2 && !essentiallyEqual(pm.GamFs[j], 1.0) &&
+            essentiallyEqual(pm.Gamma[j], 1.0)) {
+          g = pm.GamFs[j];
+        }
+        if (g < 1e-33 || g > 1e33)
+          g = 1.0;
+        double Lj = lg_to_ln * pm.Y_la[j];
+        switch (pm.DCC[j]) {
+        case DC_AQ_ELECTRON:
+        case DC_AQ_PROTON:
+        case DC_AQ_SPECIES:
+        case DC_AQ_SURCOMP:
+          Lj -= lnFmol - lnXw;
+          break;
+        default:
+          break;
+        }
+        Lj -= log(g);
+        if (!std::isfinite(Lj))
+          continue;
+        ions.push_back({Lj, zj});
+        if (zj > 0.0) {
+          has_pos = true;
+          m_pos = std::max(m_pos, Lj / zj);
+        } else {
+          has_neg = true;
+          m_neg = std::max(m_neg, Lj / (-zj));
+        }
+      }
+      if (has_pos && has_neg) {
+        auto eval_g = [&](double d, double &g_val, double &g_deriv) {
+          double max_p = -1e300, max_n = -1e300;
+          for (const auto &ion : ions) {
+            const double t = ion.L + ion.z * d + log(fabs(ion.z));
+            if (ion.z > 0.0)
+              max_p = std::max(max_p, t);
+            else
+              max_n = std::max(max_n, t);
+          }
+          double sp = 0.0, sn = 0.0, dp = 0.0, dn = 0.0;
+          for (const auto &ion : ions) {
+            if (ion.z > 0.0) {
+              const double w =
+                  exp(ion.L + ion.z * d + log(ion.z) - max_p);
+              sp += w;
+              dp += ion.z * w;
+            } else {
+              const double w =
+                  exp(ion.L + ion.z * d + log(-ion.z) - max_n);
+              sn += w;
+              dn += (-ion.z) * w;
+            }
+          }
+          const double log_sp = max_p + log(sp);
+          const double log_sn = max_n + log(sn);
+          g_val = log_sp - log_sn;
+          g_deriv = (dp / sp) + (dn / sn);
+        };
+        double d = 0.5 * (m_neg - m_pos);
+        double gv = 0.0, gd = 1.0;
+        eval_g(d, gv, gd);
+        double lo = d, hi = d;
+        if (gv < 0.0) {
+          double step = std::max(1.0, fabs(gv));
+          for (int it = 0; it < 60; ++it) {
+            hi = lo + step;
+            eval_g(hi, gv, gd);
+            if (gv >= 0.0)
+              break;
+            lo = hi;
+            step *= 2.0;
+          }
+        } else if (gv > 0.0) {
+          double step = std::max(1.0, fabs(gv));
+          for (int it = 0; it < 60; ++it) {
+            lo = hi - step;
+            eval_g(lo, gv, gd);
+            if (gv <= 0.0)
+              break;
+            hi = lo;
+            step *= 2.0;
+          }
+        }
+        d = 0.5 * (lo + hi);
+        for (int it = 0; it < 30; ++it) {
+          eval_g(d, gv, gd);
+          if (fabs(gv) < 1e-11 ||
+              (hi - lo) < 1e-12 * (1.0 + fabs(d)))
+            break;
+          if (gv < 0.0)
+            lo = d;
+          else
+            hi = d;
+          double d_new = (gd > 1e-12) ? (d - gv / gd) : 0.5 * (lo + hi);
+          if (!std::isfinite(d_new) || d_new <= lo || d_new >= hi)
+            d_new = 0.5 * (lo + hi);
+          d = d_new;
+        }
+        if (std::isfinite(d)) {
+          aq_dry_use_shift = true;
+          aq_dry_delta_uZ = d;
+        }
+      } else {
+        aq_dry_skip_charged = true;
+      }
+    }
+
     for (j = jb; j < jb + L1k;
          j++) { // calculation for all components in all phases
       gamma_primal = pm.Gamma[j]; // primal (external) activity coefficient
@@ -1900,6 +2047,13 @@ void TMultiBase::StabilityIndexes(void) {
         gamma_primal = 1.;
 
       ln_ax_dual = lg_to_ln * pm.Y_la[j]; // DualTh activity
+      if (k == 0 && j < pm.Ls && pm.EZ) {
+        if (aq_dry_skip_charged && noZero(pm.EZ[j])) {
+          ln_ax_dual = -214.0;
+        } else if (aq_dry_use_shift) {
+          ln_ax_dual += aq_dry_delta_uZ * pm.EZ[j];
+        }
+      }
       if (ln_ax_dual < -214.0)
         ln_ax_dual = -214.0;
       lnFugPur = pm.fDQF[j]; // Pure gas fugacity or end-member DQF parameter

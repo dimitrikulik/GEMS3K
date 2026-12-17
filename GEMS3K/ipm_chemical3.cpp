@@ -87,6 +87,19 @@ void TMultiBase::resetSublatRelaxState() {
   sublat_relax_state.omega_sys = 1.0;
 }
 
+void TMultiBase::resetAqRelaxState() {
+  aq_relax_state.last_it = -999;
+  aq_relax_state.active = false;
+  aq_relax_state.omega = 1.0;
+  aq_relax_state.omega_eff = 1.0;
+  aq_relax_state.max_lag = 0.0;
+  aq_relax_state.prev_used_lo = 0.0;
+  aq_relax_state.prev_res_lo = 0.0;
+  aq_relax_state.has_prev = false;
+  aq_relax_state.rev_streak = 0;
+  aq_relax_state.mono_streak = 0;
+}
+
 bool TMultiBase::phaseIsSublatticeSS(long int k) const {
   if (k < 0 || k >= pm.FIs || !pm.LsMdc || !pm.sMod || !pm.L1 || !pm.PHC)
     return false;
@@ -765,6 +778,7 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
     long int jmb, jme = 0, jsb, jse = 0;
 
     pm.FitVar[3] = 1.0; // resetting the IPM smoothing factor
+    resetAqRelaxState();
 
     for (k = 0; k < pm.FIs; k++) { // loop on solution phases
       jb = je;
@@ -889,6 +903,11 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
     if (sublat_relax_state.last_it != pm.IT) {
       sublat_relax_state.last_it = pm.IT;
       sublat_relax_state.max_lag = 0.0;
+    }
+    if (aq_relax_state.last_it != pm.IT) {
+      aq_relax_state.last_it = pm.IT;
+      aq_relax_state.max_lag = 0.0;
+      aq_relax_state.omega_eff = 1.0;
     }
     // cleaning activity coefficients
     for (j = 0; j < pm.L; j++) {
@@ -1097,6 +1116,108 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
       }
     } else if (LinkMode == LINK_UX_MODE) // Bugfix! DK 06.04.11
     {                                    // Real mode for activity coefficients
+      if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.LO >= 0 && pm.LO < je &&
+          pm.X[pm.LO] > pm.XwMinM && pm.sMod[k][SGM_MODE] != SM_IDEAL) {
+        // Guard against transient quadratic activity-model overflow during
+        // near-dry-out iterates (e.g., THelgeson/TDavies at tiny X[LO]).
+        for (long int jj = jb; jj < je; ++jj) {
+          if (!std::isfinite(pm.lnGam[jj]))
+            pm.lnGam[jj] = 0.0;
+          else
+            pm.lnGam[jj] = std::clamp(pm.lnGam[jj], -100.0, 100.0);
+        }
+      }
+      if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.LO >= 0 && pm.LO < je &&
+          pm.X[pm.LO] > pm.XwMinM && pm.sMod[k][SGM_MODE] != SM_IDEAL &&
+          pm.FitVar[4] >= 0.0 && SmoothingFactor() >= 0.999) {
+        const double used_lo = pm.F0[pm.LO];
+        const double raw_F0_lo = pm.lnGmM[pm.LO] + pm.lnGam[pm.LO];
+        const double res_lo = raw_F0_lo - used_lo;
+        double max_raw_dF0 = std::fabs(res_lo);
+        double res_dom = res_lo;
+        double used_dom = used_lo;
+        const double active_cut =
+            std::max(pm.DcMinM * 100.0, pm.XF[0] * 1.0e-12);
+        for (long int jj = jb; jj < je; ++jj) {
+          if (jj == pm.LO || pm.X[jj] > active_cut) {
+            const double signed_df = (pm.lnGmM[jj] + pm.lnGam[jj]) - pm.F0[jj];
+            const double df = std::fabs(signed_df);
+            if (df > max_raw_dF0) {
+              max_raw_dF0 = df;
+              res_dom = signed_df;
+              used_dom = pm.F0[jj];
+            }
+          }
+        }
+        // If H2O@ is pinned at the lnGam clamp (res_lo ~ 0) while a solute still
+        // oscillates, track the dominant solute residual so adaptive damping works.
+        const bool track_dom =
+            (std::fabs(res_lo) < 1.0e-6 && max_raw_dF0 > 1.0e-3);
+        const double res_track = track_dom ? res_dom : res_lo;
+        const double used_track = track_dom ? used_dom : used_lo;
+        const bool flipped_sign =
+            aq_relax_state.has_prev &&
+            (aq_relax_state.prev_res_lo * res_track < 0.0);
+        if (flipped_sign && std::fabs(res_track) > 1.0e-5) {
+          aq_relax_state.rev_streak++;
+          aq_relax_state.mono_streak = 0;
+        } else if (std::fabs(res_track) > 1.0e-5) {
+          aq_relax_state.rev_streak = 0;
+          if (aq_relax_state.has_prev &&
+              (aq_relax_state.prev_res_lo * res_track > 0.0))
+            aq_relax_state.mono_streak++;
+          else
+            aq_relax_state.mono_streak = 0;
+        }
+        const bool large_sign_rev =
+            flipped_sign &&
+            (std::fabs(res_track) > 0.1 ||
+             (aq_relax_state.active && std::fabs(res_track) > 1.0e-3));
+        const bool small_2cycle =
+            (!aq_relax_state.active) && (aq_relax_state.rev_streak >= 4) &&
+            (pm.IT >= 15) && (pm.PCI > pm.DXM);
+        const bool extreme_shock =
+            (std::fabs(res_lo) > 20.0 || max_raw_dF0 > 20.0);
+        const bool big_shock =
+            extreme_shock ||
+            ((pm.IT >= 2) && (std::fabs(res_lo) > 3.0 || max_raw_dF0 > 5.0));
+        // Never throttle recovery when raw_F0_lo relaxes back toward 0 from a spike
+        const bool recovering =
+            (std::fabs(raw_F0_lo) < std::fabs(used_lo) - 1.0) &&
+            (std::fabs(used_lo) > 10.0);
+        if (!aq_relax_state.active &&
+            (large_sign_rev || big_shock || small_2cycle)) {
+          aq_relax_state.active = true;
+          aq_relax_state.omega =
+              (small_2cycle && !big_shock && !large_sign_rev) ? 0.5 : 0.2;
+        } else if (aq_relax_state.active) {
+          if (aq_relax_state.has_prev) {
+            const double du = used_track - aq_relax_state.prev_used_lo;
+            const double dr = res_track - aq_relax_state.prev_res_lo;
+            if (std::fabs(du) > 1e-10 && du * dr < 0.0) {
+              const double omega_sec = std::clamp(-du / dr, 0.03, 0.75);
+              aq_relax_state.omega = std::clamp(
+                  0.6 * aq_relax_state.omega + 0.4 * omega_sec, 0.03, 0.75);
+            } else if (large_sign_rev ||
+                       (flipped_sign && aq_relax_state.rev_streak >= 2)) {
+              aq_relax_state.omega = std::max(0.03, aq_relax_state.omega * 0.7);
+            } else if (!big_shock && aq_relax_state.mono_streak >= 3) {
+              aq_relax_state.omega =
+                  std::min(0.75, aq_relax_state.omega * 1.15);
+            }
+          } else if (large_sign_rev) {
+            aq_relax_state.omega = std::max(0.03, aq_relax_state.omega * 0.7);
+          }
+        }
+        double om = aq_relax_state.active ? aq_relax_state.omega : 1.0;
+        const double max_step_dF0 = std::max(std::fabs(res_lo), max_raw_dF0);
+        if (big_shock && !recovering && max_step_dF0 > 3.0)
+          om = std::min(om, 2.0 / max_step_dF0);
+        aq_relax_state.omega_eff = om;
+        aq_relax_state.prev_used_lo = used_track;
+        aq_relax_state.prev_res_lo = res_track;
+        aq_relax_state.has_prev = true;
+      }
       double lnGamG;
       for (j = jb; j < je; j++) {
         if (pm.DCC[j] == DC_AQ_SURCOMP) // Workaround for aqueous surface
