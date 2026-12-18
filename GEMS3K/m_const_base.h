@@ -138,17 +138,16 @@ enum solmod_switches { // indexes of keys of phase (solution, sorption, kinetic)
       '1', // built-in Debye-Hueckel limiting law for aqueous electrolytes
   SM_AQDH2 =
       '2', // built-in 2-term Debye-Hueckel model for aqueous electrolytes
-  SM_AQDH3 = '3',  // built-in 3-term Debye-Hueckel model for aqueous
-                   // electrolytes (Karpov version)
-  SM_AQDHH = 'H',  // built-in 3-term Debye-Hueckel model for aqueous
-                   // electrolytes (Helgeson version)
-  SM_AQDHS = 'Y',  // built-in 3-term Debye-Hueckel model for aqueous
-                   // electrolytes (Shvarov version)
-  SM_AQSIT = 'S',  // built-in SIT model for aqueous electrolytes
-  SM_AQEXUQ = 'Q', // built-in extended UNIQUAC model for aqueous electrolytes
-  SM_AQPITZ = 'Z', // built-in Pitzer HMW model for aqueous electrolytes
-  SM_AQMIX =
-      'C', // built-in mixed-solvent aqueous Debye-Hueckel model (reserved)
+  SM_AQDH3 = '3',   // built-in 3-term Debye-Hueckel model for aqueous
+                    // electrolytes (Karpov version)
+  SM_AQDHH = 'H',   // built-in 3-term Debye-Hueckel model for aqueous
+                    // electrolytes (Helgeson version)
+  SM_AQDHS = 'Y',   // built-in 3-term Debye-Hueckel model for aqueous
+                    // electrolytes (Shvarov version)
+  SM_AQSIT = 'S',   // built-in SIT model for aqueous electrolytes
+  SM_AQEXUQ = 'Q',  // built-in extended UNIQUAC model for aqueous electrolytes
+  SM_AQPITZ = 'Z',  // built-in Pitzer HMW model for aqueous electrolytes
+  SM_AQMIX = 'C',   // built-in mixed-solvent aq Debye-Hueckel model (reserved)
   SM_AQELVIS = 'J', // built-in modified extended UNIQUAC model (ELVIS) for
                     // aqueous electrolyte
   SM_DONNAN = 'X',  // ion exchange (Donnan volume model) (reserved)
@@ -422,16 +421,18 @@ enum sorption_control {
   PI_P3 = 3   // SACT isotherm parameter 3 (b in BET or S in Pivovarov)
 };
 
-// W-17: Selectable effective electrolyte valency (z_eff) / Grahame EDL solver mode
-// Stored in TPhase::kin_t[1] -> pm.sMod[k][7] for backward-compatible DB schema
+// W-17: Selectable effective electrolyte valency (z_eff) / Grahame EDL solver
+// mode Stored in TPhase::kin_t[1] -> pm.sMod[k][7] for backward-compatible DB
+// schema
 enum ZEFF_MODES {
-  ZEFF_AUTO = 'N',    // Unset / default: 4th-moment RMS z_eff^(4)
-  ZEFF_POW4 = '4',    // Quartic RMS: sqrt(sum(m_i*z_i^4) / (2*I))
-  ZEFF_POW3 = '3',    // Cubic I-weighted: sum(m_i*|z_i|^3) / (2*I)
-  ZEFF_POW2 = '2',    // Charge-weighted: (2*I) / sum(m_i*|z_i|)
-  ZEFF_FIX1 = '1',    // Fixed symmetric 1:1 baseline (z_eff = 1.0)
-  ZEFF_CNTR = 'C',    // Counterion-selective z_eff^(ct) by sign(sigma_d)
-  ZEFF_GRAHAME = 'G'  // Exact multi-ion asymmetric Grahame Poisson-Boltzmann solver
+  ZEFF_AUTO = 'N', // Unset / default: 4th-moment RMS z_eff^(4)
+  ZEFF_POW4 = '4', // Quartic RMS: sqrt(sum(m_i*z_i^4) / (2*I))
+  ZEFF_POW3 = '3', // Cubic I-weighted: sum(m_i*|z_i|^3) / (2*I)
+  ZEFF_POW2 = '2', // Charge-weighted: (2*I) / sum(m_i*|z_i|)
+  ZEFF_FIX1 = '1', // Fixed symmetric 1:1 baseline (z_eff = 1.0)
+  ZEFF_CNTR = 'C', // Counterion-selective z_eff^(ct) by sign(sigma_d)
+  ZEFF_GRAHAME =
+      'G' // Exact multi-ion asymmetric Grahame Poisson-Boltzmann solver
 };
 
 enum ph_kinmet_controls { /// TKinMet: codes to control kinetic rate models
