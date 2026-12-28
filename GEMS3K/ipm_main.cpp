@@ -1242,15 +1242,20 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
   if (!pm.K2) {
     resetEDLPotentialState();
     resetSACTRelaxState();
+    resetModeASorpRelaxState();
     resetSublatRelaxState();
+    resetNonIdealRelaxState();
     resetAqRelaxState();
   } else {
     edl_psi_state.last_it = -999;
     edl_psi_state.max_psi_lag = 0.0;
     sact_relax_state.last_it = -999;
     sact_relax_state.max_lag = 0.0;
+    mode_a_sorp_state.last_it = -999;
     sublat_relax_state.last_it = -999;
     sublat_relax_state.max_lag = 0.0;
+    nonideal_relax_state.last_it = -999;
+    nonideal_relax_state.max_lag = 0.0;
     resetAqRelaxState();
   }
   status = 0;
@@ -1472,7 +1477,8 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
     if (pm.PCI <= pm.DXM && edl_converged && sublat_converged &&
         edl_psi_state.max_psi_lag <= 1e-4 &&
         sact_relax_state.max_lag <= 5e-3 &&
-        aq_relax_state.max_lag <= 1e-3) // Dikin + EDL + SACT + sublattice + aq self-consistency!
+        aq_relax_state.max_lag <= 1e-3 &&
+        nonideal_relax_state.max_lag <= 1e-2) // Dikin + EDL + SACT + sublattice + aq + non-ideal self-consistency!
       goto CONVERGED;
     if (nCNud > 0L &&
         (IT1 >= cnr - 2 && IT1 >= 2)) // finish here because u vector diverges
@@ -1491,6 +1497,8 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
         ", edl_pci=" + std::to_string(last_edl_pci);
     if (aq_relax_state.max_lag > 0.0)
       e06 += ", aq_lag=" + std::to_string(aq_relax_state.max_lag);
+    if (nonideal_relax_state.max_lag > 0.0)
+      e06 += ", nonideal_lag=" + std::to_string(nonideal_relax_state.max_lag);
     e06 += ");\n";
     setErrorMessage(6, "E06IPM: IPM Main Descent: ", e06.c_str());
   }
@@ -1687,7 +1695,7 @@ double TMultiBase::OptimizeStepSize(double LM) {
         }
       }
       const bool has_sublat = hasActiveSublatticeSS();
-      const bool has_aq_relax = aq_relax_state.active;
+      const bool has_aq_relax = aq_relax_state.phase.active;
       if (!has_sact_phase &&
           (hasActiveEDLSorption() || has_sublat || has_aq_relax) &&
           (B > C || has_sublat || has_aq_relax)) {

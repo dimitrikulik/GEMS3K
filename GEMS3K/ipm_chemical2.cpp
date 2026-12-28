@@ -1659,8 +1659,9 @@ EILModelResult TMultiBase::compute_tce(char ModCode, double I, double z_eff,
 ///    that some extreme values were obtained for some SACTs,
 ///    0 otherwise (for detecting bad PIA)
 //
-long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
-                                          long int, long int k) {
+long int TMultiBase::SurfaceActivityCoeff(
+    long int jb, long int je, long int, long int, long int k, bool skip_relax,
+    double *out_max_gain, std::vector<unsigned char> *out_active_mask) {
   long int status = 0;
   long int i, ii, j, ja, ist, iss, dentt, dentsn, Cj, ka, nss;
   long int iSurf[MNST], iSite[NSURFSITES], si = 0, jsurfsolv;
@@ -2311,6 +2312,27 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
     }
   } // j
 
+  if (skip_relax) {
+    double max_gain = 0.0;
+    for (long int jj = jb; jj < je; ++jj) {
+      const long int jj_a = jj - (pm.Ls - pm.Lads);
+      if (jj_a < 0 || jj_a >= pm.Lads ||
+          !active_mask[static_cast<size_t>(jj_a)])
+        continue;
+      if (!std::isfinite(raw_gam[static_cast<size_t>(jj_a)])) {
+        raw_gam[static_cast<size_t>(jj_a)] = 0.0;
+        pm.lnGam[jj] = 0.0;
+      }
+      max_gain = std::max(max_gain, gain_vec[static_cast<size_t>(jj_a)]);
+    }
+    if (out_max_gain)
+      *out_max_gain = max_gain;
+    if (out_active_mask) {
+      out_active_mask->assign(active_mask.begin(), active_mask.end());
+    }
+    return status;
+  }
+
   if (pm.PHC[k] != PH_ADSSBEIL && pm.Lads > 0 && pm.FitVar[4] >= 0.0 &&
       SmoothingFactor() >= 0.999) {
     auto &st = sact_relax_state;
@@ -2326,8 +2348,8 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       st.last_it = pm.IT;
       st.max_lag = 0.0;
     }
-    double s_zz = 0.0, num_bb = 0.0, den_bb = 0.0, dot_rr = 0.0;
-    double r_norm2 = 0.0, max_gain = 0.0;
+    gems3k::BBInnerProducts ip;
+    double max_gain = 0.0;
     bool any_active = false, all_init = true, all_has_prev = true;
     for (long int jj = jb; jj < je; ++jj) {
       const long int jj_a = jj - (pm.Ls - pm.Lads);
@@ -2347,15 +2369,11 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
         all_has_prev = false;
       if (ss.init) {
         const double res = raw_gam[static_cast<size_t>(jj_a)] - ss.used;
-        r_norm2 += res * res;
+        ip.addActive(res);
         st.max_lag = std::max(st.max_lag, std::fabs(res));
         if (ss.has_prev) {
-          const double dgam = ss.used - ss.prev_used;
-          const double dr = res - ss.prev_res;
-          s_zz += dgam * dgam;
-          num_bb += dgam * dr;
-          den_bb += dr * dr;
-          dot_rr += res * ss.prev_res;
+          ip.addPair(ss.used - ss.prev_used, res - ss.prev_res, res,
+                     ss.prev_res);
         }
       }
     }
@@ -2363,11 +2381,8 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       auto &ph = st.phases[static_cast<size_t>(k)];
       // Unlock full Newton/secant steps smoothly as residual enters the basin.
       const double cap_hi =
-          (r_norm2 <= 1.0e-2) ? 1.0 : ((r_norm2 <= 0.25) ? 0.75 : 0.5);
+          (ip.r_norm2 <= 1.0e-2) ? 1.0 : ((ip.r_norm2 <= 0.25) ? 0.75 : 0.5);
       const double w_jac_cap = std::clamp(1.2 / (1.0 + max_gain), 0.004, cap_hi);
-      double r_hist_max = 0.0;
-      for (int hi = 0; hi < ph.r_hist_len; ++hi)
-        r_hist_max = std::max(r_hist_max, ph.r_hist[hi]);
       double omega_k = 0.1;
       for (long int jj = jb; jj < je; ++jj) {
         const long int jj_a = jj - (pm.Ls - pm.Lads);
@@ -2379,31 +2394,19 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       }
       if (!all_init) {
         omega_k = w_jac_cap;
-        ph.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-        ph.r_hist_len = 0;
-        ph.r_hist_pos = 0;
-      } else if (all_has_prev && den_bb > 1e-22) {
-        if (num_bb < -1.0e-22 && s_zz > 1.0e-22) {
-          const double w_bb2 = -num_bb / den_bb;
-          const double w_bb1 = -s_zz / num_bb;
-          const double tau = (num_bb * num_bb) / (s_zz * den_bb);
-          const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
-          omega_k = std::clamp(w_abb, 0.004, w_jac_cap);
-        } else if (dot_rr < 0.0 &&
-                   (ph.r_hist_len == 0 || r_norm2 > 1.05 * r_hist_max)) {
-          omega_k = std::max(0.004, std::min(w_jac_cap, omega_k * 0.5));
-        } else if (dot_rr >= 0.0) {
-          omega_k = std::min(w_jac_cap, omega_k * 1.2);
-        }
+        ph.gll.reset();
+      } else if (all_has_prev && ip.s_rr > 1.0e-22) {
+        gems3k::ABBMinConfig cfg;
+        cfg.omega_min = 0.004;
+        cfg.omega_max = w_jac_cap;
+        cfg.grow_factor = 1.2;
+        cfg.eps = 1.0e-22;
+        omega_k = gems3k::computeABBMinOmega(omega_k, ip, ph.gll, cfg);
       } else {
         omega_k = std::min(omega_k, w_jac_cap);
       }
-      if (all_init) {
-        ph.r_hist[ph.r_hist_pos] = r_norm2;
-        ph.r_hist_pos = (ph.r_hist_pos + 1) % 5;
-        if (ph.r_hist_len < 5)
-          ph.r_hist_len++;
-      }
+      if (all_init)
+        ph.gll.push(ip.r_norm2);
       double max_step = 0.0;
       for (long int jj = jb; jj < je; ++jj) {
         const long int jj_a = jj - (pm.Ls - pm.Lads);

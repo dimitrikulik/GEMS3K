@@ -926,7 +926,9 @@ void TMultiBase::GEM_IPM_Init()
    // so consecutive GEM_run() calls cannot leak prior potentials or lnGam history.
    resetEDLPotentialState();
    resetSACTRelaxState();
+   resetModeASorpRelaxState();
    resetSublatRelaxState();
+   resetNonIdealRelaxState();
    resetAqRelaxState();
    int i,j,k;
 

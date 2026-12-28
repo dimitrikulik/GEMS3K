@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-28
 
-**Scope:** Theoretical analysis of [Barzilai & Borwein (1988)](./1988_Barzilai_Borwein_IMAJNA_Two-Point_Step_Size_Gradient_Methods_Article.pdf) and code-verified audit of `GEMS3K` solver and relaxation routines. Initial audit and design proposal; Phase 1–3 implementation and benchmark summaries are appended in Section 6.
+**Scope:** Theoretical analysis of [Barzilai & Borwein (1988)](./1988_Barzilai_Borwein_IMAJNA_Two-Point_Step_Size_Gradient_Methods_Article.pdf) and code-verified audit of `GEMS3K` solver and relaxation routines. Initial audit and design proposal; Phase 1–4 implementation and benchmark summaries are appended in Section 6.
 
 ---
 
@@ -392,7 +392,7 @@ Deploy Approach B as an automatic fallback whenever standard MBR hits `LM < 1e-6
 
 ## 6. Verification, Benchmarking & Phased Rollout Plan
 
-Four-phase incremental implementation and validation plan (Phases 1–3 implemented and benchmarked below):
+Four-phase incremental implementation and validation plan (Phases 1–4 implemented and benchmarked below):
 
 1. **Phase 1 (Quick wins, lowest risk):**
    - Apply MBR bugfix and linear algebra hardening: `Z == -1` fix, exact $D^{-1/2} R D^{-1/2}$ equilibration in `MakeAndSolveSystemOfLinearEquations(N, true)`, exact 1D $\lambda^*$ under Tikhonov, and normalized `PSTALL` (Opportunity 7).
@@ -471,6 +471,32 @@ Phase 3 (Opportunities 5 and 8) is implemented across [`ipm_chemical.cpp`](../GE
     - `ApSr_Def_AIA` (61 pts): **5,942 → 5,530** (`max: 295 → 111`, `184.2 → 144.0 ms`, `span = 0.0335`, `max|dKd| = 0.0066`).
   - **Fine `0.025` Apatite grids (121 pts each):** `ApSr_fine_AIA` **13,864 → 11,143** (`max: 336 → 111`, `span = 0.0369`), `ApSr_fine_SIA` **4,523 → 711** (`med = 5`, `span = 0.0290`, `max|dKd| = 0.0105`), `ApCa_fine_AIA` **16,999 → 10,516** (`max: 368 → 104`, `span = 0.0417`), `ApCa_fine_SIA` **8,479 → 700** (`med = 5`, `span = 0.0371`, `max|dKd| = 0.0074`).
   - **Secondary note:** `Dsi-lime_5` increased iterations (`133 → 304`, `1.62 → 3.77 ms`, identical `G` to `3.59e-6 J` and `pH` to `9.08e-7`), and `CASH_Def_SIA` worst point at `step = 3` (Portlandite boundary) showed `dG = 1.22e-2 J` (`it_S = 10`).
+
+### Phase 4 Implementation & Measured Benchmark Summary (2026-12-28)
+
+Phase 4 (unified `PhaseBBRelaxer` helper, Opportunity 4 coupled Mode A relaxation, and Opportunity 6 opt-in non-ideal phase relaxation) is implemented across [`phase_bb_relaxer.h`](../GEMS3K/phase_bb_relaxer.h), [`ms_multi.h`](../GEMS3K/ms_multi.h), [`ipm_chemical3.cpp`](../GEMS3K/ipm_chemical3.cpp), [`ipm_chemical2.cpp`](../GEMS3K/ipm_chemical2.cpp), [`ipm_chemical.cpp`](../GEMS3K/ipm_chemical.cpp), [`ipm_main.cpp`](../GEMS3K/ipm_main.cpp), and [`ipm_simplex.cpp`](../GEMS3K/ipm_simplex.cpp) (uncommitted, on top of Phase 3 commit `b8a0a00`).
+
+- **Changes implemented:**
+  - **Unified [`phase_bb_relaxer.h`](../GEMS3K/phase_bb_relaxer.h):** extracted `GLLResidualWindow` (5-step GLL ring buffer), `BBInnerProducts`, `ABBMinConfig`, `computeABBMinOmega()`, and `PhaseBBRelaxer`, refactoring all four existing relaxers (`edl_psi_state`, `sact_relax_state`, `sublat_relax_state`, `aq_relax_state`) onto the shared header.
+  - **Opportunity 4 — Coupled Mode A $[\frac{F}{RT}\psi,\, \ln\gamma_{\text{SACT}}]$ relaxation (`relaxModeACoupledPhase()`):** selected **`var4B`** (safeguarded coupled $\text{AA}(m \le 2)$ in unified $RT$ units with per-block mixing and trust-region fallback to independent per-block ABBmin) after ablating against single-scalar `var4A`. Preserves backward-compatible `SurfaceActivityCoeff()` signature via optional defaulted parameters (`skip_relax`, `out_max_gain`, `out_active_mask`).
+  - **Opportunity 6 — Opt-in general non-ideal phase relaxation (`relaxGeneralNonIdealPhase()`):** per-phase vector ABBmin for non-sublattice `SM_BERMAN`, `SM_REDKIS`, `SM_MARGB`, `SM_MARGT`, `SM_VANLAAR`, `SM_GUGGENM`, `SM_REGULAR`, `SM_NRTLLIQ`, `SM_WILSLIQ`, and fluid EoS models (`SM_CGFLUID`, `SM_PRFLUID`, `SM_SRFLUID`, `SM_PR78FL`, `SM_CORKFL`, `SM_STFLUID`). Remains strictly dormant ($\omega = 1.0$) on smooth runs and activates only on large sign reversals, persistent oscillations, or severe $\ln\gamma$ shocks; gated by `nonideal_relax_state.max_lag <= 1e-2`.
+- **Regression tests (all passing):**
+  - `GEMS3K/build` `ctest`: **3/3 passed** (`pstall_default_reset` 0.55 s, `sorption_api_test` 0.65 s, `dlime_dryout_test` 1.35 s; total 2.56 s).
+  - `xgems/build` `ctest`: **2/2 passed** (`test_systems` 0.38 s, `test_sorption_api` 0.19 s; total 0.57 s).
+  - Installed to both `/usr/local` and `GEMS3K/install` (required for `xgems/build`).
+- **Measured benchmarks (Phase 3 `b8a0a00` → Phase 4 `var4B`):**
+  - **Refactor parity:** Mode B (`ClaySorEl`), `CASHNK1`, `Apatite` (all 9 sweeps in `bench_phase2.py`), and `dlime` matched Phase 3 **byte-for-byte identically** (0 drift in iterations, `G`, `pH`, or `psiA`).
+  - **23-run `bench_phase1.py` suite:** total iterations **3,988 → 3,976 (−12)**; `GoeWatA` dropped **109 → 97** (`dG = 1.58e-7 J`).
+  - **Mode A pH titration sweeps (11 pts each, `var4A` vs. `var4B` ablation):**
+    - `GoeWatA` (`PH_SORPTION`, EDL `'3'` + SACT `'C'`): base **1,839** (`max = 222`, `21.04 ms`) → `var4A` **3,741** (single-scalar cap poisoning) → **`var4B` 1,355 (−484, −26.3%, `max = 168`, `16.89 ms`)**, strictly faster on **11/11 points** (`d = -0.010`: **222 → 114**, `1.95×`; `d = -0.001`: **168 → 92**, `1.83×`; `d = +0.002`: **185 → 111**, `1.67×`; `max|dG| = 4.80e-7 J`).
+    - `Gibbsite_dgc0` (`pa_DGC = 0`, EDL `'3'` + SACT `'C'`): base **1,738** (`max = 233`) → `var4A` **9,896** (`-1.53 J` basin excursion at `d = -0.010`) → **`var4B` 1,687 (−51, −2.9%, `max = 193`)**, **4.79× faster** than `Gibbsite_orig` (`8,079`), with **`max|G - G_orig| = 1.46e-6 J`** across all 11 points.
+    - `GoethitH+` (`789`), `Mont2tl01` (`965`), `Mont2tlNi01` (`970`), and `Gibbsite_orig` (`8,079`): unchanged (`+0` iters, `max|dG| = 0`).
+  - **Non-sublattice non-ideal models (Opportunity 6):**
+    - `solvus2` (Van Laar, 9 pts): **716 → 716** (`max|dG| = 0`, dormant); `solvus2_w3` (3× `PMc`): **694 → 694** (`max|dG| = 0`).
+    - `mines24` (PRSV + Van Laar): **266 → 264** (`dG = 4.64e-11 J`); `Export` (Guggenheim): **173 → 172** (`dG = 7.83e-10 J`).
+    - `CemHyds` (Guggenheim, 5-T sweep): **1,119 → 1,109** (`max: 290 → 283`, `55.76 → 54.68 ms`, `max|dG| = 3.21e-10 J`).
+    - `CemHyds_w4` (4× Guggenheim, 5-T sweep): **1,612 → 1,575** (`max: 484 → 410`, `82.78 → 73.69 ms`). At `278.15 K`: **484 → 307 (−37%, identical `G`)**. At `333.15 K`: reached exact mass-balanced (`max|db| = 0.00`) lower-energy `aq_gen + Rutile` equilibrium (`G = -788.28 vs. -684.54 J`, matching `353.15 K` branch).
+  - **Residual note:** On `GoeWatA` at `d = +0.005` (`pH 11.64`), `psiA` stopped at `-0.0965 V` vs. `-0.0901 V` baseline (`G` identical to `1.3e-8 J`, `pH` within `2e-6`) because the Mode A `PH_SORPTION` gate checks `max_psi_lag <= 1e-4` without the Mode B `edl_pci` check.
 
 ---
 

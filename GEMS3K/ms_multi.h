@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "gems3k_impex.h"
+#include "phase_bb_relaxer.h"
 #include "s_kinmet.h"
 #include "s_sorpmod.h"
 
@@ -956,9 +957,7 @@ protected:
     double prev_r_norm2 = 0.0;
     int rev_streak = 0;
     int mono_streak = 0;
-    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-    int r_hist_len = 0;
-    int r_hist_pos = 0;
+    gems3k::GLLResidualWindow gll;
   };
   struct EDLPsiRelaxState {
     long int last_it = -999;
@@ -977,9 +976,7 @@ protected:
     bool has_prev = false;
   };
   struct SactPhaseRelaxState {
-    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-    int r_hist_len = 0;
-    int r_hist_pos = 0;
+    gems3k::GLLResidualWindow gll;
   };
   struct SactRelaxState {
     long int last_it = -999;
@@ -988,52 +985,51 @@ protected:
     double max_lag = 0.0;
   } sact_relax_state;
 
+  // Coupled Mode A [FRT*psi, lnGam_SACT] safeguarded AA(m<=2) with
+  // block-preconditioned ABBmin fallback
+  struct ModeAPhaseRelaxState {
+    gems3k::PhaseBBRelaxer relax;
+    double omega_edl = 0.15;
+    double omega_sact = 0.1;
+    gems3k::GLLResidualWindow gll_edl;
+    gems3k::GLLResidualWindow gll_sact;
+    double step_cap_edl = 0.05;
+    double prev_edl_r2 = 0.0;
+    int edl_rev_streak = 0;
+    int edl_mono_streak = 0;
+    std::vector<double> prev2_dz;
+    std::vector<double> prev2_dr;
+    std::vector<unsigned char> prev2_active;
+  };
+  struct ModeASorpRelaxState {
+    long int last_it = -999;
+    std::vector<ModeAPhaseRelaxState> phases;
+  } mode_a_sorp_state;
+
   // Phase-scoped multi-site sublattice SS relaxation state during IPM
   // (vector ABBmin with 5-step GLL non-monotone window)
-  struct SublatSpeciesRelaxState {
-    double used = 0.0;
-    double prev_used = 0.0;
-    double prev_res = 0.0;
-    bool init = false;
-    bool has_prev = false;
-  };
-  struct SublatPhaseRelaxState {
-    long int jb = -1;
-    double omega = 1.0;
-    double omega_anal = 1.0;
-    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-    int r_hist_len = 0;
-    int r_hist_pos = 0;
-    int rev_streak = 0;
-    int mono_streak = 0;
-    std::vector<SublatSpeciesRelaxState> sp;
-    std::vector<double> F0_relaxed;
-    bool relaxed_valid = false;
-  };
   struct SublatRelaxState {
     long int last_it = -999;
     double max_lag = 0.0;
-    std::vector<SublatPhaseRelaxState> phases;
+    std::vector<gems3k::PhaseBBRelaxer> phases;
   } sublat_relax_state;
+
+  // Opt-in adaptive relaxation state for non-sublattice strongly non-ideal
+  // models (Berman, Margules, RK/Guggenheim, Van Laar, Regular, NRTL, Wilson,
+  // and fluid EoS) — stays dormant (omega=1) unless oscillation/shock occurs.
+  struct NonIdealRelaxState {
+    long int last_it = -999;
+    double max_lag = 0.0;
+    std::vector<gems3k::PhaseBBRelaxer> phases;
+  } nonideal_relax_state;
 
   // Adaptive aqueous activity-coefficient vector ABBmin relaxation state during
   // IPM (prevents 2-cycle limit oscillations at extreme ionic strength / dry-out
   // when Pa_AG=1, Pa_DGC=0)
   struct AqRelaxState {
     long int last_it = -999;
-    bool active = false;
-    double omega = 1.0;
-    double omega_eff = 1.0;
     double max_lag = 0.0;
-    std::vector<double> prev_used;
-    std::vector<double> prev_res;
-    std::vector<unsigned char> prev_active;
-    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-    int r_hist_len = 0;
-    int r_hist_pos = 0;
-    bool has_prev = false;
-    long int rev_streak = 0;
-    long int mono_streak = 0;
+    gems3k::PhaseBBRelaxer phase;
   } aq_relax_state;
   void Alloc_uDD(long int newN);
   void Free_uDD();
@@ -1165,8 +1161,10 @@ protected:
   // Calculation of any of 6 EIL models and NEM
   long int GouyChapman(long int jb, long int je, long int k);
   //  Surface activity coefficient terms
-  long int SurfaceActivityCoeff(long int jb, long int je, long int jpb,
-                                long int jdb, long int k);
+  long int SurfaceActivityCoeff(
+      long int jb, long int je, long int jpb, long int jdb, long int k,
+      bool skip_relax = false, double *out_max_gain = nullptr,
+      std::vector<unsigned char> *out_active_mask = nullptr);
   long int denticity_total(long int j);
   long int denticity_num_site_types(long int j);
   double update_q2_gamma(double GamJS, double GamC, long int denticity = 1);
@@ -1183,15 +1181,22 @@ protected:
   bool hasActiveEDLSorption() const;
   bool phaseHasActiveEDL(long int k) const;
   void resetSACTRelaxState();
+  void resetModeASorpRelaxState();
   void resetSublatRelaxState();
+  void resetNonIdealRelaxState();
   void resetAqRelaxState();
   bool phaseIsSublatticeSS(long int k) const;
+  bool phaseIsGeneralNonIdeal(long int k) const;
   bool hasActiveSublatticeSS() const;
   double computeSublatticePhaseStiffness(long int k, long int jb, long int jmb,
                                          long int jpb) const;
   double computeSublatticeSmoothingFactor() const;
   void relaxSublatticePhase(long int k, long int jb, long int je, long int jmb,
                             long int jpb);
+  void relaxModeACoupledPhase(long int k, long int ka, long int jb, long int je,
+                              double max_sact_gain,
+                              const std::vector<unsigned char> &sact_active);
+  void relaxGeneralNonIdealPhase(long int k, long int jb, long int je);
   // Built-in activity coefficient models
   // Generic solution model calls
   void SolModCreate(

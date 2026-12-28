@@ -82,27 +82,49 @@ bool TMultiBase::hasActiveEDLSorption() const {
   return false;
 }
 
+void TMultiBase::resetModeASorpRelaxState() {
+  mode_a_sorp_state.last_it = -999;
+  mode_a_sorp_state.phases.clear();
+}
+
 void TMultiBase::resetSublatRelaxState() {
   sublat_relax_state.last_it = -999;
   sublat_relax_state.max_lag = 0.0;
   sublat_relax_state.phases.clear();
 }
 
+void TMultiBase::resetNonIdealRelaxState() {
+  nonideal_relax_state.last_it = -999;
+  nonideal_relax_state.max_lag = 0.0;
+  nonideal_relax_state.phases.clear();
+}
+
 void TMultiBase::resetAqRelaxState() {
   aq_relax_state.last_it = -999;
-  aq_relax_state.active = false;
-  aq_relax_state.omega = 1.0;
-  aq_relax_state.omega_eff = 1.0;
   aq_relax_state.max_lag = 0.0;
-  aq_relax_state.prev_used.clear();
-  aq_relax_state.prev_res.clear();
-  aq_relax_state.prev_active.clear();
-  aq_relax_state.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-  aq_relax_state.r_hist_len = 0;
-  aq_relax_state.r_hist_pos = 0;
-  aq_relax_state.has_prev = false;
-  aq_relax_state.rev_streak = 0;
-  aq_relax_state.mono_streak = 0;
+  aq_relax_state.phase.reset();
+}
+
+bool TMultiBase::phaseIsGeneralNonIdeal(long int k) const {
+  if (k < 0 || k >= pm.FIs || !pm.sMod || !pm.L1 || !pm.PHC)
+    return false;
+  if (pm.L1[k] <= 1 || pm.sMod[k][SGM_MODE] != SM_STNGAM)
+    return false;
+  const char phc = pm.PHC[k];
+  if (phc == PH_AQUEL || phc == PH_SORPTION || phc == PH_POLYEL ||
+      phc == PH_ADSSBEIL || phc == PH_ADSORPT || phc == PH_IONEX)
+    return false;
+  if (phaseIsSublatticeSS(k))
+    return false;
+  const char mod_code = pm.sMod[k][SPHAS_TYP];
+  return (mod_code == SM_BERMAN || mod_code == SM_REDKIS ||
+          mod_code == SM_MARGB || mod_code == SM_MARGT ||
+          mod_code == SM_VANLAAR || mod_code == SM_GUGGENM ||
+          mod_code == SM_REGULAR || mod_code == SM_NRTLLIQ ||
+          mod_code == SM_WILSLIQ || mod_code == SM_CGFLUID ||
+          mod_code == SM_PRFLUID || mod_code == SM_SRFLUID ||
+          mod_code == SM_PR78FL || mod_code == SM_CORKFL ||
+          mod_code == SM_STFLUID);
 }
 
 bool TMultiBase::phaseIsSublatticeSS(long int k) const {
@@ -292,17 +314,11 @@ void TMultiBase::relaxSublatticePhase(long int k, long int jb, long int je,
     ph.relaxed_valid = false;
     return;
   }
-  if (ph.sp.size() != static_cast<size_t>(nComp) ||
-      ph.F0_relaxed.size() != static_cast<size_t>(nComp) || ph.jb != jb) {
-    ph = {};
-    ph.sp.assign(static_cast<size_t>(nComp), {});
-    ph.F0_relaxed.assign(static_cast<size_t>(nComp), 0.0);
-  }
-  ph.jb = jb;
+  ph.ensureSize(static_cast<size_t>(nComp), jb);
   ph.relaxed_valid = false;
 
   const double max_g_phase = computeSublatticePhaseStiffness(k, jb, jmb, jpb);
-  ph.omega_anal = (max_g_phase <= 1.05)
+  ph.omega_init = (max_g_phase <= 1.05)
                       ? 1.0
                       : std::clamp(1.15 / max_g_phase, 0.08, 0.5);
   if (max_g_phase <= 1.05)
@@ -313,14 +329,11 @@ void TMultiBase::relaxSublatticePhase(long int k, long int jb, long int je,
   std::vector<double> r(static_cast<size_t>(nComp), 0.0);
   std::vector<unsigned char> is_act(static_cast<size_t>(nComp), 0);
 
-  double r_norm2 = 0.0;
-  double s_zz = 0.0, s_zr = 0.0, s_rr = 0.0, dot_rr = 0.0;
-  long int n_act = 0, n_prev = 0;
+  gems3k::BBInnerProducts ip;
 
   for (long int jc = 0; jc < nComp; ++jc) {
     const long int j = jb + jc;
     const size_t sj = static_cast<size_t>(jc);
-    auto &ss = ph.sp[sj];
     const double f_old = pm.F0[j];
     const double f_raw = pm.lnGmM[j] + pm.lnGam[j];
     old_f0[sj] = f_old;
@@ -328,67 +341,48 @@ void TMultiBase::relaxSublatticePhase(long int k, long int jb, long int je,
     const bool act = (pm.Wx && pm.Wx[j] > 1.0e-16 &&
                       pm.X[j] > pm.DcMinM * 100.0 && std::isfinite(f_raw));
     is_act[sj] = act ? 1 : 0;
-    if (!ss.init)
-      ss.used = f_old;
-    const double rj = raw[sj] - ss.used;
+    if (!ph.init[sj])
+      ph.used[sj] = f_old;
+    const double rj = raw[sj] - ph.used[sj];
     r[sj] = rj;
     if (!act)
       continue;
-    n_act++;
-    r_norm2 += rj * rj;
-    if (ss.init && ss.has_prev) {
-      const double dx = ss.used - ss.prev_used;
-      const double df = rj - ss.prev_res;
-      s_zz += dx * dx;
-      s_zr += dx * df;
-      s_rr += df * df;
-      dot_rr += rj * ss.prev_res;
-      n_prev++;
+    ip.addActive(rj);
+    if (ph.init[sj] && ph.prev_active[sj]) {
+      ip.addPair(ph.used[sj] - ph.prev_used[sj], rj - ph.prev_res[sj], rj,
+                 ph.prev_res[sj]);
     }
   }
-  if (n_act == 0)
+  if (ip.n_act == 0)
     return;
 
-  double r_hist_max = 0.0;
-  for (int hi = 0; hi < ph.r_hist_len; ++hi)
-    r_hist_max = std::max(r_hist_max, ph.r_hist[hi]);
-
-  if (n_prev == 0) {
-    ph.omega = ph.omega_anal;
+  if (ip.n_common == 0) {
+    ph.omega = ph.omega_init;
     ph.rev_streak = 0;
     ph.mono_streak = 0;
   } else {
     const double omega_max =
-        (r_norm2 <= 0.25)
+        (ip.r_norm2 <= 0.25)
             ? 1.0
             : std::min(1.0, std::max(0.5, 1.8 / std::max(1.0, max_g_phase)));
-    const bool gll_worse =
-        (ph.r_hist_len > 0 && r_norm2 > 1.05 * r_hist_max);
-    if (dot_rr < 0.0 && gll_worse) {
+    const bool gll_worse = ph.gll.exceedsWindow(ip.r_norm2, 1.05);
+    if (ip.dot_rr < 0.0 && gll_worse) {
       ph.rev_streak++;
       ph.mono_streak = 0;
-    } else if (dot_rr >= 0.0) {
+    } else if (ip.dot_rr >= 0.0) {
       ph.mono_streak++;
       if (ph.mono_streak >= 3)
         ph.rev_streak = 0;
     }
-    if (s_zr < -1.0e-18 && s_rr > 1.0e-18 && s_zz > 1.0e-18) {
-      const double w_bb2 = -s_zr / s_rr;
-      const double w_bb1 = -s_zz / s_zr;
-      const double tau = (s_zr * s_zr) / (s_zz * s_rr);
-      const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
-      ph.omega = std::clamp(w_abb, 0.05, omega_max);
-    } else if (dot_rr < 0.0 && (ph.r_hist_len == 0 || gll_worse)) {
-      ph.omega = std::max(0.05, ph.omega * 0.5);
-    } else if (dot_rr >= 0.0) {
-      ph.omega = std::min(omega_max, ph.omega * 1.25);
-    }
+    gems3k::ABBMinConfig cfg;
+    cfg.omega_min = 0.05;
+    cfg.omega_max = omega_max;
+    ph.omega = gems3k::computeABBMinOmega(ph.omega, ip, ph.gll, cfg);
   }
 
   for (long int jc = 0; jc < nComp; ++jc) {
     const size_t sj = static_cast<size_t>(jc);
-    auto &ss = ph.sp[sj];
-    const double step = (ss.has_prev ? ph.omega : ph.omega_anal) * r[sj];
+    const double step = (ph.prev_active[sj] ? ph.omega : ph.omega_init) * r[sj];
     const double new_f0 = old_f0[sj] + step;
     ph.F0_relaxed[sj] = std::isfinite(new_f0) ? new_f0 : raw[sj];
     if (is_act[sj]) {
@@ -396,22 +390,536 @@ void TMultiBase::relaxSublatticePhase(long int k, long int jb, long int je,
           std::max(std::fabs(raw[sj] - ph.F0_relaxed[sj]),
                    0.5 * std::fabs(ph.F0_relaxed[sj] - old_f0[sj]));
       sublat_relax_state.max_lag = std::max(sublat_relax_state.max_lag, lag);
-      ss.prev_used = ss.used;
-      ss.prev_res = r[sj];
-      ss.has_prev = true;
-      ss.used = ph.F0_relaxed[sj];
-      ss.init = true;
+      ph.prev_used[sj] = ph.used[sj];
+      ph.prev_res[sj] = r[sj];
+      ph.prev_active[sj] = 1;
+      ph.used[sj] = ph.F0_relaxed[sj];
+      ph.init[sj] = 1;
     } else {
-      ss.used = ph.F0_relaxed[sj];
-      ss.init = true;
-      ss.has_prev = false;
+      ph.used[sj] = ph.F0_relaxed[sj];
+      ph.init[sj] = 1;
+      ph.prev_active[sj] = 0;
     }
   }
-  ph.r_hist[ph.r_hist_pos] = r_norm2;
-  ph.r_hist_pos = (ph.r_hist_pos + 1) % 5;
-  if (ph.r_hist_len < 5)
-    ph.r_hist_len++;
+  ph.gll.push(ip.r_norm2);
   ph.relaxed_valid = true;
+}
+
+void TMultiBase::relaxGeneralNonIdealPhase(long int k, long int jb,
+                                          long int je) {
+  if (k < 0 || k >= pm.FIs || !phaseIsGeneralNonIdeal(k) ||
+      pm.XF[k] <= pm.DSM || pm.FitVar[4] < 0.0 || SmoothingFactor() < 0.999)
+    return;
+  if (nonideal_relax_state.phases.size() != static_cast<size_t>(pm.FIs))
+    nonideal_relax_state.phases.assign(static_cast<size_t>(pm.FIs), {});
+  auto &ph = nonideal_relax_state.phases[static_cast<size_t>(k)];
+  const long int nComp = je - jb;
+  if (nComp <= 1) {
+    ph.relaxed_valid = false;
+    return;
+  }
+  ph.ensureSize(static_cast<size_t>(nComp), jb);
+  ph.relaxed_valid = false;
+
+  std::vector<double> raw(static_cast<size_t>(nComp), 0.0);
+  std::vector<double> old_f0(static_cast<size_t>(nComp), 0.0);
+  std::vector<double> r(static_cast<size_t>(nComp), 0.0);
+  std::vector<unsigned char> is_act(static_cast<size_t>(nComp), 0);
+
+  gems3k::BBInnerProducts ip;
+  double max_abs_r = 0.0;
+  for (long int jc = 0; jc < nComp; ++jc) {
+    const long int j = jb + jc;
+    const size_t sj = static_cast<size_t>(jc);
+    if (!std::isfinite(pm.lnGam[j]))
+      pm.lnGam[j] = 0.0;
+    const double f_old = pm.F0[j];
+    const double f_raw = pm.lnGmM[j] + pm.lnGam[j];
+    old_f0[sj] = f_old;
+    raw[sj] = std::isfinite(f_raw) ? f_raw : f_old;
+    const bool act = (pm.Wx && pm.Wx[j] > 1.0e-16 &&
+                      pm.X[j] > pm.DcMinM * 100.0 && std::isfinite(f_raw));
+    is_act[sj] = act ? 1 : 0;
+    if (!ph.init[sj])
+      ph.used[sj] = f_old;
+    const double rj = raw[sj] - ph.used[sj];
+    r[sj] = rj;
+    if (!act)
+      continue;
+    ip.addActive(rj);
+    max_abs_r = std::max(max_abs_r, std::fabs(rj));
+    if (ph.has_prev && ph.prev_active[sj]) {
+      ip.addPair(ph.used[sj] - ph.prev_used[sj], rj - ph.prev_res[sj], rj,
+                 ph.prev_res[sj]);
+    }
+  }
+  if (ip.n_act == 0)
+    return;
+
+  if (ip.n_common > 0 && ip.dot_rr < 0.0 && max_abs_r > 1.0e-4) {
+    ph.rev_streak++;
+    ph.mono_streak = 0;
+  } else if (max_abs_r > 1.0e-4) {
+    ph.rev_streak = 0;
+    if (ip.n_common > 0 && ip.dot_rr >= 0.0)
+      ph.mono_streak++;
+  }
+
+  // Strictly opt-in activation: dormant (omega=1, zero drift) on smooth runs.
+  if (!ph.active) {
+    const bool large_rev =
+        (ip.n_common > 0 && ip.dot_rr < 0.0 && max_abs_r > 0.25);
+    const bool persist_osc =
+        (ph.rev_streak >= 3 && max_abs_r > 1.0e-3 && pm.IT >= 5);
+    const bool big_jump = (pm.IT >= 2 && max_abs_r > 5.0);
+    if (large_rev || persist_osc || big_jump) {
+      ph.active = true;
+      ph.omega = (max_abs_r > 5.0) ? std::clamp(2.5 / max_abs_r, 0.05, 0.5)
+                                   : 0.4;
+    }
+  }
+
+  if (!ph.active) {
+    for (long int jc = 0; jc < nComp; ++jc) {
+      const size_t sj = static_cast<size_t>(jc);
+      ph.prev_active[sj] = is_act[sj];
+      if (is_act[sj]) {
+        ph.prev_used[sj] = ph.used[sj];
+        ph.prev_res[sj] = r[sj];
+      }
+      ph.used[sj] = raw[sj];
+      ph.init[sj] = 1;
+    }
+    ph.gll.push(ip.r_norm2);
+    ph.has_prev = true;
+    ph.relaxed_valid = false;
+    return;
+  }
+
+  const double omega_max =
+      (ip.r_norm2 <= 0.1) ? 1.0 : ((ip.r_norm2 <= 1.0) ? 0.85 : 0.65);
+  gems3k::ABBMinConfig cfg;
+  cfg.omega_min = 0.05;
+  cfg.omega_max = omega_max;
+  ph.omega = gems3k::computeABBMinOmega(ph.omega, ip, ph.gll, cfg);
+  double om = ph.omega;
+  if (max_abs_r > 5.0)
+    om = std::min(om, 2.5 / max_abs_r);
+  if (ph.mono_streak >= 4 && max_abs_r < 1.0e-4)
+    om = 1.0;
+  ph.omega_eff = om;
+  ph.relaxed_valid = (om < 0.999);
+
+  for (long int jc = 0; jc < nComp; ++jc) {
+    const size_t sj = static_cast<size_t>(jc);
+    const double new_f0 = old_f0[sj] + om * r[sj];
+    ph.F0_relaxed[sj] = std::isfinite(new_f0) ? new_f0 : raw[sj];
+    ph.prev_active[sj] = is_act[sj];
+    if (is_act[sj]) {
+      ph.prev_used[sj] = ph.used[sj];
+      ph.prev_res[sj] = r[sj];
+      if (ph.relaxed_valid) {
+        nonideal_relax_state.max_lag =
+            std::max(nonideal_relax_state.max_lag, (1.0 - om) * std::fabs(r[sj]));
+      }
+    }
+    ph.used[sj] = ph.relaxed_valid ? ph.F0_relaxed[sj] : raw[sj];
+    ph.init[sj] = 1;
+  }
+  ph.gll.push(ip.r_norm2);
+  ph.has_prev = true;
+}
+
+void TMultiBase::relaxModeACoupledPhase(
+    long int k, long int ka, long int jb, long int je, double max_sact_gain,
+    const std::vector<unsigned char> &sact_active) {
+  if (k < 0 || k >= pm.FIs || ka < 0 || ka >= pm.FIa)
+    return;
+  if (mode_a_sorp_state.phases.size() != static_cast<size_t>(pm.FIa)) {
+    mode_a_sorp_state.phases.assign(static_cast<size_t>(pm.FIa), {});
+    mode_a_sorp_state.last_it = -999;
+  }
+  if (mode_a_sorp_state.last_it != pm.IT) {
+    mode_a_sorp_state.last_it = pm.IT;
+    edl_psi_state.last_it = pm.IT;
+    edl_psi_state.max_psi_lag = 0.0;
+    sact_relax_state.last_it = pm.IT;
+    sact_relax_state.max_lag = 0.0;
+  }
+  if (edl_psi_state.last_it != pm.IT) {
+    edl_psi_state.last_it = pm.IT;
+    edl_psi_state.max_psi_lag = 0.0;
+  }
+  if (sact_relax_state.last_it != pm.IT) {
+    sact_relax_state.last_it = pm.IT;
+    sact_relax_state.max_lag = 0.0;
+  }
+
+  const long int n_comp = je - jb;
+  const size_t n_edl = static_cast<size_t>(MNST * 3);
+  const size_t n_vec = n_edl + static_cast<size_t>(n_comp);
+  auto &mp = mode_a_sorp_state.phases[static_cast<size_t>(ka)];
+  auto &rl = mp.relax;
+  rl.ensureSize(n_vec, jb);
+
+  const double FRT =
+      (pm.FRT > 0.0 && std::isfinite(pm.FRT)) ? pm.FRT : 38.943;
+  constexpr double kBaseEdlCap = 0.05;
+  constexpr double kSactStepLim = 0.5;
+
+  if (mp.prev2_dz.size() != n_vec || mp.prev2_dr.size() != n_vec ||
+      mp.prev2_active.size() != n_vec) {
+    mp.prev2_dz.assign(n_vec, 0.0);
+    mp.prev2_dr.assign(n_vec, 0.0);
+    mp.prev2_active.assign(n_vec, 0);
+    mp.omega_edl = 0.15;
+    mp.omega_sact = 0.1;
+    mp.gll_edl.reset();
+    mp.gll_sact.reset();
+    mp.step_cap_edl = kBaseEdlCap;
+    mp.prev_edl_r2 = 0.0;
+    mp.edl_rev_streak = 0;
+    mp.edl_mono_streak = 0;
+  }
+
+  std::vector<double> raw_vec(n_vec, 0.0);
+  std::vector<double> res_vec(n_vec, 0.0);
+  std::vector<double> dx0_vec(n_vec, 0.0);
+  std::vector<double> df0_vec(n_vec, 0.0);
+  std::vector<unsigned char> act_vec(n_vec, 0);
+
+  gems3k::BBInnerProducts ip_edl;  // in Volts (matches relaxEDLPotentials)
+  gems3k::BBInnerProducts ip_sact; // in RT (matches SurfaceActivityCoeff)
+  double r_coupled2 = 0.0;
+  bool any_active = false;
+  bool any_edl = false, all_edl_init = true, all_edl_prev = true;
+  bool any_sact = false, all_sact_init = true, all_sact_prev = true;
+  bool all_init = true, all_prev = true, all_prev2 = true;
+
+  // Block 1 (0..MNST*3-1): dimensionless EDL potentials FRT * Xpsi{A,B,C}
+  for (long int ist = 0; ist < MNST; ++ist) {
+    const char eilm = pm.SCMC ? pm.SCMC[ka][ist][SCMC_EILM_CODE] : SC_NEM;
+    const bool surf_act = (eilm != SC_NEM && eilm != SC_NOT_USED && pm.MASDT &&
+                           pm.MASDT[ka][ist][MSDT_FSUTSA] >= pm.DHBM);
+    double *ptrs[3] = {&pm.XpsiA[ka][ist], &pm.XpsiB[ka][ist],
+                       &pm.XpsiC[ka][ist]};
+    for (int p = 0; p < 3; ++p) {
+      const size_t idx = static_cast<size_t>(ist * 3 + p);
+      if (!surf_act)
+        continue;
+      const double raw_v = std::isfinite(*ptrs[p]) ? *ptrs[p] : 0.0;
+      const double raw_s = FRT * raw_v;
+      raw_vec[idx] = raw_s;
+      act_vec[idx] = 1;
+      any_active = true;
+      any_edl = true;
+      if (!rl.init[idx]) {
+        all_init = false;
+        all_edl_init = false;
+        all_edl_prev = false;
+        all_prev = false;
+        all_prev2 = false;
+      } else {
+        const double rj = raw_s - rl.used[idx];
+        const double rj_v = rj / FRT;
+        res_vec[idx] = rj;
+        r_coupled2 += rj * rj;
+        ip_edl.addActive(rj_v);
+        if (rl.prev_active[idx]) {
+          const double dx0 = rl.used[idx] - rl.prev_used[idx];
+          const double df0 = rj - rl.prev_res[idx];
+          dx0_vec[idx] = dx0;
+          df0_vec[idx] = df0;
+          ip_edl.addPair(dx0 / FRT, df0 / FRT, rj_v, rl.prev_res[idx] / FRT);
+          if (!mp.prev2_active[idx])
+            all_prev2 = false;
+        } else {
+          all_edl_prev = false;
+          all_prev = false;
+          all_prev2 = false;
+        }
+      }
+    }
+  }
+
+  // Block 2 (MNST*3..n_vec-1): SACT lnGam (already in dimensionless RT units)
+  for (long int jc = 0; jc < n_comp; ++jc) {
+    const long int jj = jb + jc;
+    const long int ja = jj - (pm.Ls - pm.Lads);
+    if (ja < 0 || ja >= pm.Lads ||
+        ja >= static_cast<long int>(sact_active.size()) ||
+        !sact_active[static_cast<size_t>(ja)])
+      continue;
+    const size_t idx = n_edl + static_cast<size_t>(jc);
+    const double raw_g = std::isfinite(pm.lnGam[jj]) ? pm.lnGam[jj] : 0.0;
+    raw_vec[idx] = raw_g;
+    act_vec[idx] = 1;
+    any_active = true;
+    any_sact = true;
+    if (!rl.init[idx]) {
+      all_init = false;
+      all_sact_init = false;
+      all_sact_prev = false;
+      all_prev = false;
+      all_prev2 = false;
+    } else {
+      const double rj = raw_g - rl.used[idx];
+      res_vec[idx] = rj;
+      r_coupled2 += rj * rj;
+      ip_sact.addActive(rj);
+      if (rl.prev_active[idx]) {
+        const double dx0 = rl.used[idx] - rl.prev_used[idx];
+        const double df0 = rj - rl.prev_res[idx];
+        dx0_vec[idx] = dx0;
+        df0_vec[idx] = df0;
+        ip_sact.addPair(dx0, df0, rj, rl.prev_res[idx]);
+        if (!mp.prev2_active[idx])
+          all_prev2 = false;
+      } else {
+        all_sact_prev = false;
+        all_prev = false;
+        all_prev2 = false;
+      }
+    }
+  }
+  if (!any_active)
+    return;
+
+  // Independent per-block ABBmin mixing parameters (no cross-block cap poisoning)
+  if (any_edl) {
+    const double edl_om_max = (ip_edl.r_norm2 <= 1.0e-4)
+                                  ? 1.0
+                                  : ((ip_edl.r_norm2 <= 1.0e-2) ? 0.75 : 0.5);
+    if (!all_edl_init) {
+      mp.omega_edl = 0.15;
+      mp.step_cap_edl = kBaseEdlCap;
+      mp.edl_rev_streak = 0;
+      mp.edl_mono_streak = 0;
+      mp.gll_edl.reset();
+    } else if (all_edl_prev && ip_edl.s_rr > 1.0e-18) {
+      if (mp.step_cap_edl <= 0.0)
+        mp.step_cap_edl = kBaseEdlCap;
+      const bool gll_worse = mp.gll_edl.exceedsWindow(ip_edl.r_norm2, 1.05);
+      if (ip_edl.dot_rr < 0.0 &&
+          (gll_worse ||
+           (ip_edl.r_norm2 > 0.5 * mp.prev_edl_r2 &&
+            mp.edl_rev_streak >= 2))) {
+        mp.edl_rev_streak++;
+        mp.edl_mono_streak = 0;
+        if (mp.edl_rev_streak >= 3)
+          mp.step_cap_edl = std::max(2.0e-4, mp.step_cap_edl * 0.5);
+      } else if (ip_edl.dot_rr >= 0.0 ||
+                 (mp.gll_edl.len > 0 &&
+                  ip_edl.r_norm2 <= 0.5 * mp.gll_edl.maxVal())) {
+        mp.edl_mono_streak++;
+        if (mp.edl_mono_streak >= 3 ||
+            (mp.gll_edl.len > 0 &&
+             ip_edl.r_norm2 <= 0.5 * mp.gll_edl.maxVal())) {
+          mp.edl_rev_streak = 0;
+          mp.step_cap_edl = std::min(kBaseEdlCap, mp.step_cap_edl * 1.15);
+        }
+      }
+      gems3k::ABBMinConfig cfg;
+      cfg.omega_min = 0.005;
+      cfg.omega_max = edl_om_max;
+      cfg.check_plateau = true;
+      cfg.plateau_r2_floor = 1.0e-4;
+      mp.omega_edl =
+          gems3k::computeABBMinOmega(mp.omega_edl, ip_edl, mp.gll_edl, cfg);
+    }
+    if (all_edl_init)
+      mp.gll_edl.push(ip_edl.r_norm2);
+    mp.prev_edl_r2 = ip_edl.r_norm2;
+  }
+
+  double w_jac_cap = 0.5;
+  if (any_sact) {
+    const double cap_hi = (ip_sact.r_norm2 <= 1.0e-2)
+                              ? 1.0
+                              : ((ip_sact.r_norm2 <= 0.25) ? 0.75 : 0.5);
+    w_jac_cap = std::clamp(1.2 / (1.0 + max_sact_gain), 0.004, cap_hi);
+    if (!all_sact_init) {
+      mp.omega_sact = w_jac_cap;
+      mp.gll_sact.reset();
+    } else if (all_sact_prev && ip_sact.s_rr > 1.0e-22) {
+      gems3k::ABBMinConfig cfg;
+      cfg.omega_min = 0.004;
+      cfg.omega_max = w_jac_cap;
+      cfg.grow_factor = 1.2;
+      cfg.eps = 1.0e-22;
+      mp.omega_sact =
+          gems3k::computeABBMinOmega(mp.omega_sact, ip_sact, mp.gll_sact, cfg);
+    } else {
+      mp.omega_sact = std::min(mp.omega_sact, w_jac_cap);
+    }
+    if (all_sact_init)
+      mp.gll_sact.push(ip_sact.r_norm2);
+  }
+
+  // Safeguarded coupled AA(m <= 2) on unified RT-scaled vector [FRT*psi, lnGam]
+  // with per-block mixing and strict trust-region rejection to block-ABBmin.
+  std::vector<double> step_vec(n_vec, 0.0);
+  bool used_aa = false;
+  if (any_edl && any_sact && all_init && all_prev && r_coupled2 > 1.0e-18) {
+    double g00 = 0.0, g01 = 0.0, g11 = 0.0, b0 = 0.0, b1 = 0.0;
+    for (size_t idx = 0; idx < n_vec; ++idx) {
+      if (!act_vec[idx])
+        continue;
+      const double df0 = df0_vec[idx];
+      const double df1 = mp.prev2_dr[idx];
+      const double rj = res_vec[idx];
+      g00 += df0 * df0;
+      g01 += df0 * df1;
+      g11 += df1 * df1;
+      b0 += df0 * rj;
+      b1 += df1 * rj;
+    }
+    double gamma0 = 0.0, gamma1 = 0.0;
+    bool solved_aa = false;
+    if (all_prev2 && g00 > 1.0e-18 && g11 > 1.0e-18) {
+      const double reg = 1.0e-12 * (g00 + g11);
+      const double a00 = g00 + reg;
+      const double a11 = g11 + reg;
+      const double det = a00 * a11 - g01 * g01;
+      if (det > 1.0e-10 * a00 * a11) {
+        gamma0 = (a11 * b0 - g01 * b1) / det;
+        gamma1 = (a00 * b1 - g01 * b0) / det;
+        solved_aa = true;
+      }
+    }
+    if (!solved_aa && g00 > 1.0e-18) {
+      gamma0 = b0 / g00;
+      gamma1 = 0.0;
+      solved_aa = true;
+    }
+    if (solved_aa && (std::fabs(gamma0) + std::fabs(gamma1)) <= 10.0) {
+      const double beta_edl = std::clamp(mp.omega_edl, 0.05, 0.85);
+      const double beta_sact = std::clamp(mp.omega_sact, 0.01, w_jac_cap);
+      double r_aa_norm2 = 0.0;
+      double max_edl_cand_v = 0.0;
+      double max_sact_cand = 0.0;
+      std::vector<double> cand(n_vec, 0.0);
+      for (size_t idx = 0; idx < n_vec; ++idx) {
+        if (!act_vec[idx])
+          continue;
+        const double r_aa = res_vec[idx] - gamma0 * df0_vec[idx] -
+                            gamma1 * mp.prev2_dr[idx];
+        const double x_shift =
+            -gamma0 * dx0_vec[idx] - gamma1 * mp.prev2_dz[idx];
+        r_aa_norm2 += r_aa * r_aa;
+        if (idx < n_edl) {
+          cand[idx] = x_shift + beta_edl * r_aa;
+          max_edl_cand_v =
+              std::max(max_edl_cand_v, std::fabs(cand[idx]) / FRT);
+        } else {
+          cand[idx] = x_shift + beta_sact * r_aa;
+          max_sact_cand = std::max(max_sact_cand, std::fabs(cand[idx]));
+        }
+      }
+      if (std::isfinite(r_aa_norm2) && r_aa_norm2 <= 1.02 * r_coupled2 &&
+          max_edl_cand_v <= 2.0 * mp.step_cap_edl && max_sact_cand <= 1.0) {
+        step_vec.swap(cand);
+        used_aa = true;
+      }
+    }
+  }
+
+  // Fallback per-block trust-region step sizes (decoupled, no cross-block stall)
+  const double step_cap_edl =
+      (mp.step_cap_edl > 0.0) ? mp.step_cap_edl : kBaseEdlCap;
+  double max_sact_step = 0.0;
+  for (size_t idx = n_edl; idx < n_vec; ++idx) {
+    if (act_vec[idx]) {
+      const double base = rl.init[idx] ? rl.used[idx] : 0.0;
+      const double res = raw_vec[idx] - base;
+      max_sact_step = std::max(max_sact_step, std::fabs(mp.omega_sact * res));
+    }
+  }
+  const double sact_lim = (!all_sact_init) ? 3.5 : kSactStepLim;
+  const double sact_scale =
+      (max_sact_step > sact_lim) ? (sact_lim / max_sact_step) : 1.0;
+
+  // Save 2nd-order history before overwriting prev_*
+  for (size_t idx = 0; idx < n_vec; ++idx) {
+    if (act_vec[idx] && rl.init[idx] && rl.prev_active[idx]) {
+      mp.prev2_dz[idx] = dx0_vec[idx];
+      mp.prev2_dr[idx] = df0_vec[idx];
+      mp.prev2_active[idx] = 1;
+    } else {
+      mp.prev2_active[idx] = 0;
+    }
+  }
+
+  // Update EDL planes and write back unscaled potentials (Volts)
+  for (long int ist = 0; ist < MNST; ++ist) {
+    double *ptrs[3] = {&pm.XpsiA[ka][ist], &pm.XpsiB[ka][ist],
+                       &pm.XpsiC[ka][ist]};
+    for (int p = 0; p < 3; ++p) {
+      const size_t idx = static_cast<size_t>(ist * 3 + p);
+      if (!act_vec[idx]) {
+        rl.prev_active[idx] = 0;
+        continue;
+      }
+      const double raw_v = raw_vec[idx] / FRT;
+      if (!rl.init[idx]) {
+        const double init_psi =
+            (pm.pNP) ? std::clamp(raw_v, -0.5, 0.5)
+                     : std::clamp(mp.omega_edl * raw_v, -0.05, 0.05);
+        rl.used[idx] = FRT * init_psi;
+        rl.prev_used[idx] = rl.used[idx];
+        rl.prev_res[idx] = raw_vec[idx] - rl.used[idx];
+        rl.init[idx] = 1;
+        rl.prev_active[idx] = 0;
+      } else {
+        const double base = rl.used[idx];
+        const double rj = res_vec[idx];
+        const double step_rt =
+            used_aa ? step_vec[idx]
+                    : FRT * std::clamp(mp.omega_edl * (rj / FRT), -step_cap_edl,
+                                       step_cap_edl);
+        rl.prev_used[idx] = base;
+        rl.prev_res[idx] = rj;
+        rl.prev_active[idx] = 1;
+        rl.used[idx] = base + step_rt;
+      }
+      const double used_v = rl.used[idx] / FRT;
+      *ptrs[p] = used_v;
+      edl_psi_state.max_psi_lag =
+          std::max(edl_psi_state.max_psi_lag, std::fabs(raw_v - used_v));
+    }
+  }
+
+  // Update SACT species and write back lnGam (RT units)
+  for (long int jc = 0; jc < n_comp; ++jc) {
+    const size_t idx = n_edl + static_cast<size_t>(jc);
+    if (!act_vec[idx]) {
+      rl.prev_active[idx] = 0;
+      continue;
+    }
+    const long int jj = jb + jc;
+    if (!rl.init[idx]) {
+      const double init_g = std::clamp(raw_vec[idx], -10.0, 12.0);
+      rl.used[idx] = init_g;
+      rl.prev_used[idx] = init_g;
+      rl.prev_res[idx] = 0.0;
+      rl.init[idx] = 1;
+      rl.prev_active[idx] = 0;
+      sact_relax_state.max_lag =
+          std::max(sact_relax_state.max_lag, std::fabs(raw_vec[idx] - init_g));
+    } else {
+      const double base = rl.used[idx];
+      const double rj = res_vec[idx];
+      sact_relax_state.max_lag =
+          std::max(sact_relax_state.max_lag, std::fabs(rj));
+      const double step_rt =
+          used_aa ? step_vec[idx] : (sact_scale * mp.omega_sact * rj);
+      rl.prev_used[idx] = base;
+      rl.prev_res[idx] = rj;
+      rl.prev_active[idx] = 1;
+      rl.used[idx] = base + step_rt;
+    }
+    pm.lnGam[jj] = rl.used[idx];
+  }
 }
 
 void TMultiBase::relaxEDLPotentials(long int ka) {
@@ -454,12 +962,7 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
     double df0[3] = {0.0, 0.0, 0.0};
     double dx1[3] = {0.0, 0.0, 0.0};
     double df1[3] = {0.0, 0.0, 0.0};
-    double s_zz = 0.0;
-    double num_bb = 0.0;
-    double den_bb = 0.0;
-    double d_raw2 = 0.0;
-    double dot_rr = 0.0;
-    double r_norm2 = 0.0;
+    gems3k::BBInnerProducts ip;
     double omega_ist = edl_psi_state.planes[idx][0].omega;
     for (int p = 0; p < 3; ++p) {
       const auto &ps = edl_psi_state.planes[idx][p];
@@ -471,18 +974,13 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
         all_has_prev2 = false;
       if (ps.init) {
         r[p] = raws[p] - ps.used;
-        r_norm2 += r[p] * r[p];
+        ip.addActive(r[p]);
         if (ps.has_prev) {
           dx0[p] = ps.used - ps.prev_used;
           df0[p] = r[p] - ps.prev_res;
-          const double d_raw = df0[p] + dx0[p];
-          d_raw2 += d_raw * d_raw;
           dx1[p] = ps.prev2_dx;
           df1[p] = ps.prev2_df;
-          s_zz += dx0[p] * dx0[p];
-          num_bb += dx0[p] * df0[p];
-          den_bb += df0[p] * df0[p];
-          dot_rr += r[p] * ps.prev_res;
+          ip.addPair(dx0[p], df0[p], r[p], ps.prev_res);
         }
       }
     }
@@ -491,68 +989,51 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
     const double bb_min = is_site_bal_edl ? kOmegaMin : 0.005;
     // Unlock full Newton/secant steps smoothly as residual enters the basin.
     const double omega_max =
-        (r_norm2 <= 1.0e-4) ? 1.0 : ((r_norm2 <= 1.0e-2) ? 0.75 : 0.5);
-    double r_hist_max = 0.0;
-    for (int hi = 0; hi < surf.r_hist_len; ++hi)
-      r_hist_max = std::max(r_hist_max, surf.r_hist[hi]);
+        (ip.r_norm2 <= 1.0e-4) ? 1.0 : ((ip.r_norm2 <= 1.0e-2) ? 0.75 : 0.5);
 
     if (!all_init) {
       omega_ist = 0.15;
       surf.step_cap = base_max_step;
       surf.rev_streak = 0;
       surf.mono_streak = 0;
-      surf.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-      surf.r_hist_len = 0;
-      surf.r_hist_pos = 0;
-    } else if (all_has_prev && den_bb > 1e-18) {
+      surf.gll.reset();
+    } else if (all_has_prev && ip.s_rr > 1e-18) {
       if (surf.step_cap <= 0.0)
         surf.step_cap = base_max_step;
       // Non-monotone GLL trust-region guard: allow BB's natural short spikes
       // and only shrink step_cap on sustained growth beyond the 5-step window.
-      const bool gll_worse =
-          (surf.r_hist_len > 0 && r_norm2 > 1.05 * r_hist_max);
-      if (dot_rr < 0.0 &&
+      const bool gll_worse = surf.gll.exceedsWindow(ip.r_norm2, 1.05);
+      if (ip.dot_rr < 0.0 &&
           (gll_worse ||
-           (r_norm2 > 0.5 * surf.prev_r_norm2 && surf.rev_streak >= 2))) {
+           (ip.r_norm2 > 0.5 * surf.prev_r_norm2 && surf.rev_streak >= 2))) {
         surf.rev_streak++;
         surf.mono_streak = 0;
         if (surf.rev_streak >= 3) {
           surf.step_cap = std::max(2.0e-4, surf.step_cap * 0.5);
         }
-      } else if (dot_rr >= 0.0 ||
-                 (surf.r_hist_len > 0 && r_norm2 <= 0.5 * r_hist_max)) {
+      } else if (ip.dot_rr >= 0.0 ||
+                 (surf.gll.len > 0 && ip.r_norm2 <= 0.5 * surf.gll.maxVal())) {
         surf.mono_streak++;
         if (surf.mono_streak >= 3 ||
-            (surf.r_hist_len > 0 && r_norm2 <= 0.5 * r_hist_max)) {
+            (surf.gll.len > 0 && ip.r_norm2 <= 0.5 * surf.gll.maxVal())) {
           surf.rev_streak = 0;
           surf.step_cap = std::min(base_max_step, surf.step_cap * 1.15);
         }
       }
-      // Avoid inflating omega_ist on charge-saturated (±2.5 C/m2) plateaus where
-      // raw potentials stay flat (d_raw == 0 => df0 == -dx0 => -num_bb/den_bb == 1).
-      const bool is_saturated_plateau =
-          (r_norm2 > 1.0e-4 && d_raw2 <= 1.0e-10 * den_bb);
-      if (!is_saturated_plateau && num_bb < -1.0e-18 && s_zz > 1.0e-18) {
-        const double w_bb2 = -num_bb / den_bb;
-        const double w_bb1 = -s_zz / num_bb;
-        const double tau = (num_bb * num_bb) / (s_zz * den_bb);
-        const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
-        omega_ist = std::clamp(w_abb, bb_min, omega_max);
-      } else if (dot_rr < 0.0 && (surf.r_hist_len == 0 || gll_worse)) {
-        omega_ist = std::max(bb_min, omega_ist * 0.5);
-      } else if (!is_saturated_plateau && dot_rr >= 0.0) {
-        omega_ist = std::min(omega_max, omega_ist * 1.25);
-      }
+      gems3k::ABBMinConfig cfg;
+      cfg.omega_min = bb_min;
+      cfg.omega_max = omega_max;
+      cfg.check_plateau = true;
+      cfg.plateau_r2_floor = 1.0e-4;
+      omega_ist = gems3k::computeABBMinOmega(omega_ist, ip, surf.gll, cfg);
     }
-    if (all_init) {
-      surf.r_hist[surf.r_hist_pos] = r_norm2;
-      surf.r_hist_pos = (surf.r_hist_pos + 1) % 5;
-      if (surf.r_hist_len < 5)
-        surf.r_hist_len++;
-    }
+    if (all_init)
+      surf.gll.push(ip.r_norm2);
     const double step_cap =
         (surf.step_cap > 0.0) ? surf.step_cap : base_max_step;
-    surf.prev_r_norm2 = r_norm2;
+    surf.prev_r_norm2 = ip.r_norm2;
+    const double r_norm2 = ip.r_norm2;
+    const double den_bb = ip.s_rr;
 
     // Use safeguarded Anderson Acceleration (m <= 2) on site-balance EDL
     // models (PH_ADSSBEIL), where pm.X responds solely to (Psi, X) without
@@ -1090,10 +1571,16 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
       for (auto &ph : sublat_relax_state.phases)
         ph.relaxed_valid = false;
     }
+    if (nonideal_relax_state.last_it != pm.IT) {
+      nonideal_relax_state.last_it = pm.IT;
+      nonideal_relax_state.max_lag = 0.0;
+      for (auto &ph : nonideal_relax_state.phases)
+        ph.relaxed_valid = false;
+    }
     if (aq_relax_state.last_it != pm.IT) {
       aq_relax_state.last_it = pm.IT;
       aq_relax_state.max_lag = 0.0;
-      aq_relax_state.omega_eff = 1.0;
+      aq_relax_state.phase.omega_eff = 1.0;
     }
     // cleaning activity coefficients
     for (j = 0; j < pm.L; j++) {
@@ -1240,15 +1727,25 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
       case PH_SORPTION: // electrostatic potenials from Gouy-Chapman eqn
         if (pm.PHC[0] == PH_AQUEL && pmpXFk > pm.DSM &&
             (pm.XFA[0] > pm.XwMinM && pm.XF[0] > pm.DSM)) {
+          const bool use_coupled_mode_a =
+              (pm.E && ka >= 0 && ka < pm.FIa && pm.FitVar[4] >= 0.0 &&
+               SmoothingFactor() >= 0.999 && phaseHasActiveEDL(k));
           if (pm.E) {
             statusGC = GouyChapman(jb, je, k);
-            if (ka >= 0 && ka < pm.FIa && pm.FitVar[4] >= 0.0 &&
-                SmoothingFactor() >= 0.999)
+            if (!use_coupled_mode_a && ka >= 0 && ka < pm.FIa &&
+                pm.FitVar[4] >= 0.0 && SmoothingFactor() >= 0.999)
               relaxEDLPotentials(ka);
             // PoissonBoltzmann( q, jb, je, k )
           }
           // Calculating surface activity coefficient terms
-          statusSACT = SurfaceActivityCoeff(jb, je, jpb, jdb, k);
+          double max_sact_gain = 0.0;
+          std::vector<unsigned char> sact_active;
+          statusSACT = SurfaceActivityCoeff(
+              jb, je, jpb, jdb, k, use_coupled_mode_a,
+              use_coupled_mode_a ? &max_sact_gain : nullptr,
+              use_coupled_mode_a ? &sact_active : nullptr);
+          if (use_coupled_mode_a)
+            relaxModeACoupledPhase(k, ka, jb, je, max_sact_gain, sact_active);
         }
         break;
       case PH_ADSSBEIL: // Extension of electrostatic models to site-balance SCM
@@ -1315,25 +1812,14 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
       if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.LO >= 0 && pm.LO < je &&
           pm.X[pm.LO] > pm.XwMinM && pm.sMod[k][SGM_MODE] != SM_IDEAL &&
           pm.FitVar[4] >= 0.0 && SmoothingFactor() >= 0.999) {
-        if (aq_relax_state.prev_used.size() != static_cast<size_t>(je) ||
-            aq_relax_state.prev_res.size() != static_cast<size_t>(je) ||
-            aq_relax_state.prev_active.size() != static_cast<size_t>(je)) {
-          aq_relax_state.prev_used.assign(static_cast<size_t>(je), 0.0);
-          aq_relax_state.prev_res.assign(static_cast<size_t>(je), 0.0);
-          aq_relax_state.prev_active.assign(static_cast<size_t>(je), 0);
-          aq_relax_state.has_prev = false;
-          aq_relax_state.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
-          aq_relax_state.r_hist_len = 0;
-          aq_relax_state.r_hist_pos = 0;
-        }
+        auto &aq = aq_relax_state.phase;
+        aq.ensureSize(static_cast<size_t>(je), 0);
         const double used_lo = pm.F0[pm.LO];
         const double raw_F0_lo = pm.lnGmM[pm.LO] + pm.lnGam[pm.LO];
         const double res_lo = raw_F0_lo - used_lo;
         double max_raw_dF0 = std::fabs(res_lo);
         double res_dom = res_lo;
-        double r_norm2 = 0.0;
-        double s_uu = 0.0, s_ur = 0.0, s_rr = 0.0, dot_rr = 0.0;
-        long int n_common = 0;
+        gems3k::BBInnerProducts ip;
         const double active_cut =
             std::max(pm.DcMinM * 100.0, pm.XF[0] * 1.0e-12);
         for (long int jj = jb; jj < je; ++jj) {
@@ -1344,20 +1830,15 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
           const double raw_j = pm.lnGmM[jj] + pm.lnGam[jj];
           const double res_j = raw_j - used_j;
           const double df = std::fabs(res_j);
-          r_norm2 += res_j * res_j;
+          ip.addActive(res_j);
           if (df > max_raw_dF0) {
             max_raw_dF0 = df;
             res_dom = res_j;
           }
           const size_t sj = static_cast<size_t>(jj);
-          if (aq_relax_state.has_prev && aq_relax_state.prev_active[sj]) {
-            const double du = used_j - aq_relax_state.prev_used[sj];
-            const double dr = res_j - aq_relax_state.prev_res[sj];
-            s_uu += du * du;
-            s_ur += du * dr;
-            s_rr += dr * dr;
-            dot_rr += res_j * aq_relax_state.prev_res[sj];
-            n_common++;
+          if (aq.has_prev && aq.prev_active[sj]) {
+            ip.addPair(used_j - aq.prev_used[sj], res_j - aq.prev_res[sj],
+                       res_j, aq.prev_res[sj]);
           }
         }
         // Trigger diagnostics still monitor H2O@ or dominant solute when H2O@
@@ -1365,24 +1846,23 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
         const bool track_dom =
             (std::fabs(res_lo) < 1.0e-6 && max_raw_dF0 > 1.0e-3);
         const double res_track = track_dom ? res_dom : res_lo;
-        const bool flipped_sign = (n_common > 0) && (dot_rr < 0.0);
+        const bool flipped_sign = (ip.n_common > 0) && (ip.dot_rr < 0.0);
         if (flipped_sign && max_raw_dF0 > 1.0e-5) {
-          aq_relax_state.rev_streak++;
-          aq_relax_state.mono_streak = 0;
+          aq.rev_streak++;
+          aq.mono_streak = 0;
         } else if (max_raw_dF0 > 1.0e-5) {
-          aq_relax_state.rev_streak = 0;
-          if (n_common > 0 && dot_rr > 0.0)
-            aq_relax_state.mono_streak++;
+          aq.rev_streak = 0;
+          if (ip.n_common > 0 && ip.dot_rr > 0.0)
+            aq.mono_streak++;
           else
-            aq_relax_state.mono_streak = 0;
+            aq.mono_streak = 0;
         }
         const bool large_sign_rev =
             flipped_sign &&
             (std::fabs(res_track) > 0.1 ||
-             (aq_relax_state.active && std::fabs(res_track) > 1.0e-3));
-        const bool small_2cycle =
-            (!aq_relax_state.active) && (aq_relax_state.rev_streak >= 4) &&
-            (pm.IT >= 15) && (pm.PCI > pm.DXM);
+             (aq.active && std::fabs(res_track) > 1.0e-3));
+        const bool small_2cycle = (!aq.active) && (aq.rev_streak >= 4) &&
+                                  (pm.IT >= 15) && (pm.PCI > pm.DXM);
         const bool extreme_shock =
             (std::fabs(res_lo) > 20.0 || max_raw_dF0 > 20.0);
         const bool big_shock =
@@ -1392,59 +1872,51 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
         const bool recovering =
             (std::fabs(raw_F0_lo) < std::fabs(used_lo) - 1.0) &&
             (std::fabs(used_lo) > 10.0);
-        double r_hist_max = 0.0;
-        for (int hi = 0; hi < aq_relax_state.r_hist_len; ++hi)
-          r_hist_max = std::max(r_hist_max, aq_relax_state.r_hist[hi]);
-        if (!aq_relax_state.active &&
-            (large_sign_rev || big_shock || small_2cycle)) {
-          aq_relax_state.active = true;
-          aq_relax_state.omega =
+        if (!aq.active && (large_sign_rev || big_shock || small_2cycle)) {
+          aq.active = true;
+          aq.omega =
               (small_2cycle && !big_shock && !large_sign_rev) ? 0.5 : 0.2;
-        } else if (aq_relax_state.active) {
+        } else if (aq.active) {
           const double aq_omega_max =
               (!big_shock && max_raw_dF0 < 1.0) ? 1.0 : 0.75;
-          if (n_common > 0 && s_ur < -1.0e-18 && s_rr > 1.0e-18 &&
-              s_uu > 1.0e-18) {
-            const double w_bb2 = -s_ur / s_rr;
-            const double w_bb1 = -s_uu / s_ur;
-            const double tau = (s_ur * s_ur) / (s_uu * s_rr);
-            const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
-            aq_relax_state.omega = std::clamp(w_abb, 0.03, aq_omega_max);
-          } else if ((large_sign_rev ||
-                      (flipped_sign && aq_relax_state.rev_streak >= 2)) &&
-                     (aq_relax_state.r_hist_len == 0 ||
-                      r_norm2 > 1.05 * r_hist_max ||
-                      aq_relax_state.rev_streak >= 3)) {
-            aq_relax_state.omega = std::max(0.03, aq_relax_state.omega * 0.7);
-          } else if (!big_shock && aq_relax_state.mono_streak >= 2) {
-            aq_relax_state.omega =
-                std::min(aq_omega_max, aq_relax_state.omega * 1.25);
+          if (ip.n_common > 0 && ip.s_zr < -1.0e-18 && ip.s_rr > 1.0e-18 &&
+              ip.s_zz > 1.0e-18) {
+            gems3k::ABBMinConfig cfg;
+            cfg.omega_min = 0.03;
+            cfg.omega_max = aq_omega_max;
+            aq.omega = gems3k::computeABBMinOmega(aq.omega, ip, aq.gll, cfg);
+          } else if ((large_sign_rev || (flipped_sign && aq.rev_streak >= 2)) &&
+                     (aq.gll.len == 0 ||
+                      aq.gll.exceedsWindow(ip.r_norm2, 1.05) ||
+                      aq.rev_streak >= 3)) {
+            aq.omega = std::max(0.03, aq.omega * 0.7);
+          } else if (!big_shock && aq.mono_streak >= 2) {
+            aq.omega = std::min(aq_omega_max, aq.omega * 1.25);
           }
         }
-        double om = aq_relax_state.active ? aq_relax_state.omega : 1.0;
+        double om = aq.active ? aq.omega : 1.0;
         const double max_step_dF0 = std::max(std::fabs(res_lo), max_raw_dF0);
         if (big_shock && !recovering && max_step_dF0 > 3.0)
           om = std::min(om, 2.0 / max_step_dF0);
-        aq_relax_state.omega_eff = om;
-        aq_relax_state.r_hist[aq_relax_state.r_hist_pos] = r_norm2;
-        aq_relax_state.r_hist_pos = (aq_relax_state.r_hist_pos + 1) % 5;
-        if (aq_relax_state.r_hist_len < 5)
-          aq_relax_state.r_hist_len++;
+        aq.omega_eff = om;
+        aq.gll.push(ip.r_norm2);
         for (long int jj = jb; jj < je; ++jj) {
           const size_t sj = static_cast<size_t>(jj);
           const bool is_act = (jj == pm.LO || pm.X[jj] > active_cut);
-          aq_relax_state.prev_active[sj] = is_act ? 1 : 0;
+          aq.prev_active[sj] = is_act ? 1 : 0;
           if (is_act) {
             const double used_j = pm.F0[jj];
             const double raw_j = pm.lnGmM[jj] + pm.lnGam[jj];
-            aq_relax_state.prev_used[sj] = used_j;
-            aq_relax_state.prev_res[sj] = raw_j - used_j;
+            aq.prev_used[sj] = used_j;
+            aq.prev_res[sj] = raw_j - used_j;
           }
         }
-        aq_relax_state.has_prev = true;
+        aq.has_prev = true;
       }
       if (k < pm.FIs && phaseIsSublatticeSS(k)) {
         relaxSublatticePhase(k, jb, je, jmb_sl, jpb);
+      } else if (k < pm.FIs && phaseIsGeneralNonIdeal(k)) {
+        relaxGeneralNonIdealPhase(k, jb, je);
       }
       double lnGamG;
       for (j = jb; j < je; j++) {
