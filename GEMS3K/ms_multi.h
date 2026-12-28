@@ -1249,6 +1249,7 @@ protected:
   bool shouldDeactivateChargeBalance() const;
   long int solveMBRWithRegularization(long int N, bool useLinearWeights,
                                       double lambda);
+  bool solveMBRDualBoxProjection(long int N, long int Z, double AbsMbCutoff);
   double DikinsCriterion(long int N, bool initAppr);
   double StepSizeEstimate(bool initAppr);
   void Restore_Y_YF_Vectors();

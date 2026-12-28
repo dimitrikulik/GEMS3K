@@ -945,7 +945,7 @@ double TMultiBase::DirectionalDerivativeGX(double LM) {
         break;
       }
     }
-    if (X_asym > 0.0 && XFw > 0.0)
+    if (logXw > -100.0 && X_asym > 0.0 && XFw > 0.0)
       dG -= mu_Xw * (X_asym / XFw);
     if (X_sym > 0.0 && XF > 0.0)
       dG -= mu_XF * (X_sym / XF);

@@ -839,6 +839,7 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
   // Track previous max normalized residual to detect oscillation
   double prev_maxRelRes = std::numeric_limits<double>::max();
   long int stalledIter = 0;
+  bool tried_dual_proj = false;
   for (IT1 = 0; IT1 < pa_p->DP; IT1++, pm.ITF++) {
     // get size of task
     pm.NR = pm.N;
@@ -927,6 +928,26 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       return std::min(lm_feas, 1.0);
     };
 
+    // Try Dual Box-Projection (Semismooth Newton + Preconditioned ABBmin)
+    // once if standard MBR hits singular matrix, bound-jammed LM, or stall.
+    auto tryDualBoxProjectionExit = [&]() -> bool {
+      if (tried_dual_proj)
+        return false;
+      tried_dual_proj = true;
+      if (solveMBRDualBoxProjection(N, Z, AbsMbCutoff_stall)) {
+        for (j = 0; j < pm.L; j++)
+          pm.X[j] = pm.Y[j];
+        TotalPhasesAmounts(pm.X, pm.XF, pm.XFA);
+        if (pm.PD == 2)
+          CalculateActivityCoefficients(LINK_UX_MODE);
+        gems_logger->debug("MBR({}): recovered feasibility via Dual "
+                           "Box-Projection (IT1={})",
+                           WhereCalledFrom, IT1);
+        return true;
+      }
+      return false;
+    };
+
     WeightMultipliers(true); // creating R matrix
 
     // Assembling and solving the system of linearized equations
@@ -950,6 +971,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
         }
       }
       if (sRet == 1) {
+        if (tryDualBoxProjectionExit())
+          return 0;
         iRet = 1;
         std::string buf = "(EFD(" + std::to_string(WhereCalledFrom) + ")";
         buf += "Degeneration in R matrix (fault in SLE solver).\n"
@@ -988,6 +1011,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
 
     if (LM < 1e-6) // SD 1e-6 was
     {              // Experimental
+      if (tryDualBoxProjectionExit())
+        return 0;
       iRet = 3;
       // Identify exact limiting DC and top failing ICs for actionable diagnostics
       long int j_lim = -1;
@@ -1128,6 +1153,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       }
 
       if (stalled || stalledIter >= 10) {
+        if (any_failing && tryDualBoxProjectionExit())
+          return 0;
         gems_logger->warn("MBR({}): stall at IT1={} stalledIter={} "
                           "maxDeltaY={:.3e} curRelRes={:.3e} prevRelRes={:.3e} "
                           "curAbsRes={:.3e}",
@@ -1156,6 +1183,20 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       dpExhaustedWithoutStallDetection) // DW behavior plus mandatory failure on
                                         // PSTALL=0 exhaustion
   {
+    // Last-resort Dual Box-Projection before returning E04IPM
+    pm.NR = pm.N;
+    if (shouldDeactivateChargeBalance())
+      pm.NR = pm.N - 1;
+    N = pm.NR;
+    Z = pm.N - pm.E;
+    if (solveMBRDualBoxProjection(N, Z, AbsMbCutoff_stall)) {
+      for (j = 0; j < pm.L; j++)
+        pm.X[j] = pm.Y[j];
+      TotalPhasesAmounts(pm.X, pm.XF, pm.XFA);
+      if (pm.PD == 2)
+        CalculateActivityCoefficients(LINK_UX_MODE);
+      return 0;
+    }
     iRet = 2;
     std::string buf = "(MBR(" + std::to_string(WhereCalledFrom);
     buf += ")) Maximum allowed number of MBR iterations (";
@@ -1530,6 +1571,88 @@ long int TMultiBase::CheckMassBalanceResiduals(double *Y) {
 double TMultiBase::OptimizeStepSize(double LM) {
   if (!std::isfinite(LM) || LM <= 0.0)
     return 0.0;
+
+  // Fast cancellation-free 1D safeguarded secant / Illinois root-finder on
+  // dG/d(lambda) = 0 using DirectionalDerivativeGX_Sublat (exact for frozen
+  // pm.G across all phase types). Fall back to Golden Section near aqueous
+  // dry-out cutoff transitions or on non-finite / unbounded steps.
+  const bool near_aq_dryout =
+      (pm.PHC && pm.PHC[0] == PH_AQUEL && pm.YFA && pm.YFA[0] > 0.0 &&
+       pm.YFA[0] <= pm.XwMinM * 10.0);
+  if (!near_aq_dryout && pm.W && pm.MU && pm.Y && pm.YF && pm.YFA) {
+    const double d_0 = DirectionalDerivativeGX_Sublat(0.0);
+    if (std::isfinite(d_0) && d_0 < 0.0) {
+      const double lam_unit = std::min(1.0, 0.95 * LM);
+      if (lam_unit > 0.0) {
+        const double d_unit = DirectionalDerivativeGX_Sublat(lam_unit);
+        bool have_bracket = false;
+        double lo = 0.0, hi = lam_unit, d_lo = d_0, d_hi = d_unit;
+        if (std::isfinite(d_unit)) {
+          if (d_unit > 0.0) {
+            have_bracket = true;
+          } else if (LM <= 1.0) {
+            return lam_unit;
+          } else {
+            const double lam_hi = std::min(0.95 * LM, 2.0);
+            const double d_try = DirectionalDerivativeGX_Sublat(lam_hi);
+            if (std::isfinite(d_try)) {
+              if (d_try > 0.0) {
+                lo = lam_unit;
+                d_lo = d_unit;
+                hi = lam_hi;
+                d_hi = d_try;
+                have_bracket = true;
+              } else if (LM <= 2.0) {
+                return lam_hi;
+              }
+            }
+          }
+        }
+        if (have_bracket) {
+          const double x_tol = 1.0e-4 * std::max(1.0, hi);
+          const double g_tol = 1.0e-7 * std::fabs(d_0);
+          int last_side = 0;
+          bool valid = true;
+          for (int it_s = 0; it_s < 16 && (hi - lo) > x_tol; ++it_s) {
+            double mid;
+            if (d_hi < 1.0e299 && std::fabs(d_hi - d_lo) > 1.0e-300) {
+              mid = hi - d_hi * (hi - lo) / (d_hi - d_lo);
+              if (mid <= lo + 0.05 * (hi - lo) ||
+                  mid >= hi - 0.05 * (hi - lo))
+                mid = 0.5 * (lo + hi);
+            } else {
+              mid = 0.5 * (lo + hi);
+            }
+            const double d_mid = DirectionalDerivativeGX_Sublat(mid);
+            if (!std::isfinite(d_mid)) {
+              valid = false;
+              break;
+            }
+            if (std::fabs(d_mid) <= g_tol)
+              return mid;
+            if (d_mid < 0.0) {
+              lo = mid;
+              d_lo = d_mid;
+              if (last_side == -1 && d_hi < 1.0e299)
+                d_hi *= 0.5;
+              last_side = -1;
+            } else {
+              hi = mid;
+              d_hi = d_mid;
+              if (last_side == 1)
+                d_lo *= 0.5;
+              last_side = 1;
+            }
+          }
+          if (valid) {
+            const double res = 0.5 * (lo + hi);
+            if (std::isfinite(res) && res > 0.0)
+              return res;
+          }
+        }
+      }
+    }
+  }
 
   double A = 0.0;
   double B = LM;
@@ -1989,6 +2112,410 @@ static void assembleNormalEquations(const MULTI &pm, const long int *arrL,
           BB[ii] += pm.F[jj] * (*(pm.A + (ii) + (jj)*Na)) * pm.W[jj];
         }
   }
+}
+
+bool TMultiBase::solveMBRDualBoxProjection(long int N, long int Z,
+                                           double AbsMbCutoff) {
+  if (N <= 0 || Z <= 0 || pm.L <= 0 || !pm.Y || !pm.A || !pm.B || !pm.C ||
+      !pm.RLC || !pm.DLL || !pm.DUL)
+    return false;
+
+  const BASE_PARAM *pa_p = base_param();
+  const double y_min = std::min(pm.lowPosNum, pm.DcMinM);
+  const long int Na = pm.N;
+
+  std::vector<double> tol(static_cast<size_t>(N), pm.DHBM);
+  for (long int i = 0; i < N; ++i) {
+    if (pm.E && i == pm.N - 1) {
+      tol[static_cast<size_t>(i)] = pm.DSM;
+    } else {
+      tol[static_cast<size_t>(i)] =
+          pa_p->DT ? std::min(AbsMbCutoff, pm.B[i] * pm.DHBM)
+                   : (pm.B[i] * pm.DHBM);
+    }
+  }
+
+  std::vector<double> y0(static_cast<size_t>(pm.L), 0.0);
+  std::vector<double> lo_b(static_cast<size_t>(pm.L), 0.0);
+  std::vector<double> hi_b(static_cast<size_t>(pm.L), 0.0);
+  std::vector<double> w(static_cast<size_t>(pm.L), 0.0);
+  bool any_free = false;
+  for (long int j = 0; j < pm.L; ++j) {
+    const size_t sj = static_cast<size_t>(j);
+    const double yj = pm.Y[j];
+    y0[sj] = yj;
+    if (yj <= y_min ||
+        (pm.E && N < pm.N && std::fabs(pm.A[j * Na + (pm.N - 1)]) > 1.0e-12)) {
+      lo_b[sj] = hi_b[sj] = yj;
+      w[sj] = 0.0;
+      continue;
+    }
+    switch (pm.RLC[j]) {
+    case NO_LIM:
+    case LOWER_LIM: {
+      const double d = std::max(yj - pm.DLL[j], 0.0);
+      const double eps = std::min(1.0e-12, 1.0e-4 * d);
+      lo_b[sj] = pm.DLL[j] + std::max(eps, y_min);
+      hi_b[sj] = 1.0e100;
+      w[sj] = std::max(d, 1.0e-12);
+      any_free = true;
+      break;
+    }
+    case UPPER_LIM: {
+      const double d = std::max(pm.DUL[j] - yj, 0.0);
+      const double eps = std::min(1.0e-12, 1.0e-4 * d);
+      lo_b[sj] = y_min;
+      hi_b[sj] = std::max(lo_b[sj], pm.DUL[j] - eps);
+      w[sj] = std::max(d, 1.0e-12);
+      any_free = true;
+      break;
+    }
+    case BOTH_LIM: {
+      const double span = pm.DUL[j] - pm.DLL[j];
+      if (span <= 2.0 * y_min) {
+        lo_b[sj] = hi_b[sj] = yj;
+        w[sj] = 0.0;
+      } else {
+        const double eps = std::min(1.0e-12, 1.0e-3 * span);
+        lo_b[sj] = pm.DLL[j] + eps;
+        hi_b[sj] = pm.DUL[j] - eps;
+        if (hi_b[sj] < lo_b[sj]) {
+          lo_b[sj] = hi_b[sj] = 0.5 * (pm.DLL[j] + pm.DUL[j]);
+          w[sj] = 0.0;
+        } else {
+          const double d_lo = std::max(yj - pm.DLL[j], 0.0);
+          const double d_hi = std::max(pm.DUL[j] - yj, 0.0);
+          const double d_harm = (d_lo * d_hi) / span;
+          w[sj] = std::max(d_harm, 1.0e-3 * span);
+          any_free = true;
+        }
+      }
+      break;
+    }
+    default:
+      lo_b[sj] = hi_b[sj] = yj;
+      w[sj] = 0.0;
+      break;
+    }
+  }
+  if (!any_free)
+    return false;
+
+  std::vector<double> c0(static_cast<size_t>(N), 0.0);
+  std::vector<double> h_diag_full(static_cast<size_t>(N), 0.0);
+  for (long int i = 0; i < N; ++i)
+    c0[static_cast<size_t>(i)] = pm.B[i];
+  for (long int j = 0; j < pm.L; ++j) {
+    const size_t sj = static_cast<size_t>(j);
+    for (long int idx = arrL[j]; idx < arrL[j + 1]; ++idx) {
+      const long int i = arrAN[idx];
+      if (i >= N)
+        continue;
+      const double aji = pm.A[j * Na + i];
+      c0[static_cast<size_t>(i)] -= aji * y0[sj];
+      if (w[sj] > 0.0)
+        h_diag_full[static_cast<size_t>(i)] += aji * aji * w[sj];
+    }
+  }
+
+  auto evalDual = [&](const std::vector<double> &u,
+                      std::vector<double> &y_out,
+                      std::vector<unsigned char> &free_out,
+                      std::vector<double> &g_out, double &psi_out,
+                      double &max_rel_out, bool &conv_out) -> bool {
+    g_out.assign(static_cast<size_t>(N), 0.0);
+    for (long int i = 0; i < N; ++i)
+      g_out[static_cast<size_t>(i)] = -pm.B[i];
+    double psi = 0.0;
+    for (long int j = 0; j < pm.L; ++j) {
+      const size_t sj = static_cast<size_t>(j);
+      double yj = y0[sj];
+      if (w[sj] > 0.0) {
+        double tj = 0.0;
+        for (long int idx = arrL[j]; idx < arrL[j + 1]; ++idx) {
+          const long int i = arrAN[idx];
+          if (i < N)
+            tj += pm.A[j * Na + i] * u[static_cast<size_t>(i)];
+        }
+        const double zj = y0[sj] + w[sj] * tj;
+        if (zj <= lo_b[sj]) {
+          yj = lo_b[sj];
+          free_out[sj] = 0;
+        } else if (zj >= hi_b[sj]) {
+          yj = hi_b[sj];
+          free_out[sj] = 0;
+        } else {
+          yj = zj;
+          free_out[sj] = 1;
+        }
+        const double dy = yj - y0[sj];
+        psi += dy * tj - 0.5 * (dy * dy) / w[sj];
+      } else {
+        free_out[sj] = 0;
+      }
+      if (!std::isfinite(yj))
+        return false;
+      y_out[sj] = yj;
+      for (long int idx = arrL[j]; idx < arrL[j + 1]; ++idx) {
+        const long int i = arrAN[idx];
+        if (i < N)
+          g_out[static_cast<size_t>(i)] += pm.A[j * Na + i] * yj;
+      }
+    }
+    for (long int i = 0; i < N; ++i) {
+      const size_t si = static_cast<size_t>(i);
+      psi -= u[si] * c0[si];
+      if (!std::isfinite(g_out[si]))
+        return false;
+    }
+    if (!std::isfinite(psi))
+      return false;
+    psi_out = psi;
+    bool conv = true;
+    double max_rel = 0.0;
+    for (long int i = 0; i < N; ++i) {
+      const size_t si = static_cast<size_t>(i);
+      const double ag = std::fabs(g_out[si]);
+      if (i < Z) {
+        const double ti = tol[si];
+        const bool fail_i = pa_p->DT ? (ag > AbsMbCutoff || ag > pm.B[i] * pm.DHBM)
+                                     : (ag > pm.B[i] * pm.DHBM);
+        if (fail_i)
+          conv = false;
+        if (pm.B[i] >= pm.DcMinM)
+          max_rel = std::max(max_rel, ag / std::max(ti, 1.0e-30));
+      } else if (pm.E && i == pm.N - 1) {
+        // Enforce electroneutrality when charge balance is active in N=pm.NR.
+        constexpr double kChargeTol = 1.0e-10;
+        if (ag > kChargeTol)
+          conv = false;
+        max_rel = std::max(max_rel, ag / kChargeTol);
+      }
+    }
+    max_rel_out = max_rel;
+    conv_out = conv;
+    return true;
+  };
+
+  auto solveNewtonDir = [&](const std::vector<unsigned char> &free_mask,
+                            const std::vector<double> &g,
+                            std::vector<double> &d_out) -> bool {
+    std::vector<double> H(static_cast<size_t>(N * N), 0.0);
+    for (long int j = 0; j < pm.L; ++j) {
+      const size_t sj = static_cast<size_t>(j);
+      if (!free_mask[sj] || w[sj] <= 0.0)
+        continue;
+      const double wj = w[sj];
+      for (long int a = arrL[j]; a < arrL[j + 1]; ++a) {
+        const long int ia = arrAN[a];
+        if (ia >= N)
+          continue;
+        const double ai = pm.A[j * Na + ia] * wj;
+        for (long int b = arrL[j]; b < arrL[j + 1]; ++b) {
+          const long int ib = arrAN[b];
+          if (ib >= N)
+            continue;
+          H[static_cast<size_t>(ia + ib * N)] += ai * pm.A[j * Na + ib];
+        }
+      }
+    }
+    std::vector<double> scale(static_cast<size_t>(N), 1.0);
+    for (long int i = 0; i < N; ++i) {
+      const double di = H[static_cast<size_t>(i + i * N)];
+      scale[static_cast<size_t>(i)] = (di > 1.0e-300) ? std::sqrt(di) : 1.0;
+    }
+    const double regs[3] = {0.0, 1.0e-11, 1.0e-8};
+    for (int ri = 0; ri < 3; ++ri) {
+      Array2D<double> M(N, N, 0.0);
+      Array1D<double> rhs(N, 0.0);
+      for (long int i = 0; i < N; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const double di = H[static_cast<size_t>(i + i * N)];
+        rhs[(int)i] = (di > 1.0e-300) ? (-g[si] / scale[si]) : 0.0;
+        for (long int k = 0; k < N; ++k) {
+          if (i == k)
+            M[(int)i][(int)k] = ((di > 1.0e-300) ? 1.0 : 0.0) + regs[ri];
+          else if (di > 1.0e-300 && H[static_cast<size_t>(k + k * N)] > 1.0e-300)
+            M[(int)i][(int)k] = H[static_cast<size_t>(i + k * N)] /
+                                (scale[si] * scale[static_cast<size_t>(k)]);
+        }
+      }
+      JAMA::Cholesky<double> chol(M);
+      if (!chol.is_spd())
+        continue;
+      Array1D<double> sol = chol.solve(rhs);
+      bool ok = true;
+      d_out.assign(static_cast<size_t>(N), 0.0);
+      double gd = 0.0, g2 = 0.0, d2 = 0.0;
+      for (long int i = 0; i < N; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const double val =
+            (H[static_cast<size_t>(i + i * N)] > 1.0e-300)
+                ? (sol[(int)i] / scale[si])
+                : 0.0;
+        if (!std::isfinite(val)) {
+          ok = false;
+          break;
+        }
+        d_out[si] = val;
+        gd += g[si] * val;
+        g2 += g[si] * g[si];
+        d2 += val * val;
+      }
+      if (ok && d2 > 0.0 && gd < -1.0e-14 * std::sqrt(g2 * d2))
+        return true;
+    }
+    return false;
+  };
+
+  std::vector<double> u(static_cast<size_t>(N), 0.0);
+  std::vector<double> u_prev(static_cast<size_t>(N), 0.0);
+  std::vector<double> g(static_cast<size_t>(N), 0.0);
+  std::vector<double> g_prev(static_cast<size_t>(N), 0.0);
+  std::vector<double> y(static_cast<size_t>(pm.L), 0.0);
+  std::vector<unsigned char> free_mask(static_cast<size_t>(pm.L), 0);
+  std::vector<double> u_try(static_cast<size_t>(N), 0.0);
+  std::vector<double> g_try(static_cast<size_t>(N), 0.0);
+  std::vector<double> y_try(static_cast<size_t>(pm.L), 0.0);
+  std::vector<unsigned char> free_try(static_cast<size_t>(pm.L), 0);
+  std::vector<double> d_step(static_cast<size_t>(N), 0.0);
+
+  double psi = 0.0, max_rel = 0.0;
+  bool conv = false;
+  if (!evalDual(u, y, free_mask, g, psi, max_rel, conv))
+    return false;
+
+  std::array<double, 5> psi_hist = {psi, psi, psi, psi, psi};
+  int hist_len = 1, hist_pos = 1 % 5;
+  bool has_prev = false;
+  double best_rel = max_rel;
+  int stall_cnt = 0;
+
+  constexpr int kMaxDualIter = 60;
+  for (int it = 0; it < kMaxDualIter; ++it) {
+    if (conv) {
+      for (long int j = 0; j < pm.L; ++j)
+        pm.Y[j] = y[static_cast<size_t>(j)];
+      for (long int i = 0; i < N; ++i)
+        pm.Uefd[i] = u[static_cast<size_t>(i)];
+      MassBalanceResiduals(pm.N, pm.L, pm.A, pm.Y, pm.B, pm.C);
+      return true;
+    }
+
+    double psi_max = psi_hist[0];
+    for (int hi = 1; hi < hist_len; ++hi)
+      psi_max = std::max(psi_max, psi_hist[hi]);
+
+    bool accepted = false;
+    double psi_try = 0.0, rel_try = 0.0;
+    bool conv_try = false;
+
+    // 1. Equilibrated Semismooth Newton step with GLL non-monotone Armijo
+    if (solveNewtonDir(free_mask, g, d_step)) {
+      double gd = 0.0;
+      for (long int i = 0; i < N; ++i)
+        gd += g[static_cast<size_t>(i)] * d_step[static_cast<size_t>(i)];
+      double alpha = 1.0;
+      for (int ls = 0; ls < 8; ++ls) {
+        for (long int i = 0; i < N; ++i)
+          u_try[static_cast<size_t>(i)] =
+              u[static_cast<size_t>(i)] + alpha * d_step[static_cast<size_t>(i)];
+        if (evalDual(u_try, y_try, free_try, g_try, psi_try, rel_try,
+                     conv_try) &&
+            (conv_try || psi_try <= psi_max + 1.0e-4 * alpha * gd)) {
+          accepted = true;
+          break;
+        }
+        alpha *= 0.5;
+      }
+    }
+
+    // 2. Preconditioned ABBmin fallback (factorization-free)
+    if (!accepted) {
+      double alpha_bb = 1.0;
+      if (has_prev) {
+        double s_uu = 0.0, s_ug = 0.0, s_gg = 0.0;
+        for (long int i = 0; i < N; ++i) {
+          const size_t si = static_cast<size_t>(i);
+          if (h_diag_full[si] <= 1.0e-300)
+            continue;
+          const double p_i = 1.0 / std::max(h_diag_full[si], 1.0e-30);
+          const double du = u[si] - u_prev[si];
+          const double dg = g[si] - g_prev[si];
+          s_uu += (du * du) / p_i;
+          s_ug += du * dg;
+          s_gg += p_i * dg * dg;
+        }
+        if (s_ug > 1.0e-300 && s_uu > 1.0e-300 && s_gg > 1.0e-300) {
+          const double a_bb2 = s_ug / s_gg;
+          const double a_bb1 = s_uu / s_ug;
+          const double tau = (s_ug * s_ug) / (s_uu * s_gg);
+          alpha_bb = std::clamp((tau < 0.8) ? a_bb2 : a_bb1, 1.0e-6, 1.0e6);
+        }
+      }
+      double gd = 0.0;
+      for (long int i = 0; i < N; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const double p_i = (h_diag_full[si] > 1.0e-300)
+                               ? (1.0 / std::max(h_diag_full[si], 1.0e-30))
+                               : 0.0;
+        d_step[si] = -alpha_bb * p_i * g[si];
+        gd += g[si] * d_step[si];
+      }
+      if (gd < 0.0) {
+        double alpha = 1.0;
+        for (int ls = 0; ls < 10; ++ls) {
+          for (long int i = 0; i < N; ++i)
+            u_try[static_cast<size_t>(i)] =
+                u[static_cast<size_t>(i)] +
+                alpha * d_step[static_cast<size_t>(i)];
+          if (evalDual(u_try, y_try, free_try, g_try, psi_try, rel_try,
+                       conv_try) &&
+              (conv_try || psi_try <= psi_max + 1.0e-4 * alpha * gd)) {
+            accepted = true;
+            break;
+          }
+          alpha *= 0.5;
+        }
+      }
+    }
+
+    if (!accepted)
+      break;
+
+    u_prev = u;
+    g_prev = g;
+    has_prev = true;
+    u.swap(u_try);
+    g.swap(g_try);
+    y.swap(y_try);
+    free_mask.swap(free_try);
+    psi = psi_try;
+    max_rel = rel_try;
+    conv = conv_try;
+
+    psi_hist[hist_pos] = psi;
+    hist_pos = (hist_pos + 1) % 5;
+    if (hist_len < 5)
+      hist_len++;
+
+    if (max_rel < best_rel * 0.999) {
+      best_rel = max_rel;
+      stall_cnt = 0;
+    } else if (++stall_cnt >= 10) {
+      break;
+    }
+  }
+
+  if (conv) {
+    for (long int j = 0; j < pm.L; ++j)
+      pm.Y[j] = y[static_cast<size_t>(j)];
+    for (long int i = 0; i < N; ++i)
+      pm.Uefd[i] = u[static_cast<size_t>(i)];
+    MassBalanceResiduals(pm.N, pm.L, pm.A, pm.Y, pm.B, pm.C);
+    return true;
+  }
+  return false;
 }
 
 long int TMultiBase::solveMBRWithRegularization(long int N, bool useLinearWeights,
