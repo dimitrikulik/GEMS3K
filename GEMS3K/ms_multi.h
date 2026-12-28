@@ -988,11 +988,32 @@ protected:
     double max_lag = 0.0;
   } sact_relax_state;
 
-  // Analytical multi-site sublattice SS damping state during IPM
+  // Phase-scoped multi-site sublattice SS relaxation state during IPM
+  // (vector ABBmin with 5-step GLL non-monotone window)
+  struct SublatSpeciesRelaxState {
+    double used = 0.0;
+    double prev_used = 0.0;
+    double prev_res = 0.0;
+    bool init = false;
+    bool has_prev = false;
+  };
+  struct SublatPhaseRelaxState {
+    long int jb = -1;
+    double omega = 1.0;
+    double omega_anal = 1.0;
+    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+    int r_hist_len = 0;
+    int r_hist_pos = 0;
+    int rev_streak = 0;
+    int mono_streak = 0;
+    std::vector<SublatSpeciesRelaxState> sp;
+    std::vector<double> F0_relaxed;
+    bool relaxed_valid = false;
+  };
   struct SublatRelaxState {
     long int last_it = -999;
     double max_lag = 0.0;
-    double omega_sys = 1.0;
+    std::vector<SublatPhaseRelaxState> phases;
   } sublat_relax_state;
 
   // Adaptive aqueous activity-coefficient vector ABBmin relaxation state during
@@ -1166,7 +1187,11 @@ protected:
   void resetAqRelaxState();
   bool phaseIsSublatticeSS(long int k) const;
   bool hasActiveSublatticeSS() const;
+  double computeSublatticePhaseStiffness(long int k, long int jb, long int jmb,
+                                         long int jpb) const;
   double computeSublatticeSmoothingFactor() const;
+  void relaxSublatticePhase(long int k, long int jb, long int je, long int jmb,
+                            long int jpb);
   // Built-in activity coefficient models
   // Generic solution model calls
   void SolModCreate(

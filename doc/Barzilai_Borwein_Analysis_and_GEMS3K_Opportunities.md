@@ -379,6 +379,27 @@ Phase 1 (Opportunities 7, 3, and 1) is implemented across [`ipm_main.cpp`](../GE
   - **Known Phase 2 follow-up (`CASHNK1/1TCi+CH`):** Diagonal equilibration in MBR solves `1TCi+CH` in 1 iteration to `rel_res = 1.99e-16`, but that slightly different feasible initial point triggers a longer trajectory (`193 → 762` iters, identical `G` within `3.3e-6 J`, `pH` within `1.8e-7`) under the legacy static global `sublat_relax_state.omega_sys`. Replacing global sublattice damping with phase-scoped vector ABBmin/AA is **Phase 2**.
   - **Minor EDL/SACT variance:** `Mon2tlmNi01_monod` (`250 → 415`), `ClaySorEl-Mon2tlmNi-dat` (`182 → 316`), `ClaySorp-Mont2tl01-dat` (`57 → 136`), `GoeFerMSA-GoeWatA-dat` (`377 → 436`), `AluSioMSA-Gibbsite-dat` (`774 → 792`); thermodynamic parity holds (`dG <= 2.4e-4 J`, `dpH <= 5.6e-4` across sorption systems).
 
+### Phase 2 Implementation & Measured Benchmark Summary (2026-12-28)
+
+Phase 2 (Opportunity 2: phase-scoped vector ABBmin for sublattice solid solutions) is implemented across [`ms_multi.h`](../GEMS3K/ms_multi.h), [`ipm_chemical3.cpp`](../GEMS3K/ipm_chemical3.cpp), and [`ipm_chemical.cpp`](../GEMS3K/ipm_chemical.cpp) (uncommitted, on top of Phase 1 commit `b4c7dda`).
+
+- **Design chosen from ablation (`var2A` vs. `var2B` vs. `var2C`):**
+  - Replaced global `sublat_relax_state.omega_sys` with per-phase `SublatPhaseRelaxState` (`omega`, `omega_anal`, 5-step GLL ring buffer, `SublatSpeciesRelaxState` vector, `F0_relaxed`), factored out `computeSublatticePhaseStiffness()` and added `relaxSublatticePhase()`, and scoped `DC_PrimalChemicalPotentialUpdate()` strictly per sublattice phase (leaving `PH_AQUEL` and non-sublattice phases untouched).
+  - Pure phase-scoped vector ABBmin (`var2A`, basin-unlocked to `1.0`) outperformed both `ABBmin + AA(m <= 2)` (`var2B`: `24,510` vs. `19,240` total iters across the 6 target sweeps) and Jacobian-capped `var2C` (`19,646` total iters; wider fine `ApSr` spans `0.0579/0.0705` vs. `0.0371/0.0388`). Unused AA fields were removed.
+  - Note: `CASHNK1/1TCi+CH` ships with legacy `pa_DGC = -0.0007` (explicitly bypassing adaptive relaxers when `SmoothingFactor() < 0.999`), so Phase 2 accelerates default-tolerance (`pa_AG = 1, pa_DGC = 0`) sweeps while keeping legacy `pa_DGC < 0` behavior unchanged.
+- **Regression tests (all passing):**
+  - `GEMS3K/build` `ctest`: **3/3 passed**.
+  - `xgems/build` `ctest`: **2/2 passed**.
+  - All 23 Phase 1 sorption and `dlime` runs matched `b4c7dda` **identically** (zero iteration or thermodynamic drift).
+- **Apples-to-apples Phase 1 (`b4c7dda`) vs. Phase 2 (`var2A`) on `Apatite` & `CASHNK1` default tolerances (`pa_AG = 1, pa_DGC = 0, pa_DK = 1e-5`):**
+  - `ApSr_Def_SIA` (61 pts): total **1,600 → 1,350 (−16%)**, median **23 → 8 (2.9× faster)**, max **166 → 109**, time **61.2 → 51.4 ms**, plateau `lgKd` span **0.0367 → 0.0341**, `max|dKd|` **0.0108 → 0.0096**, `med|dKd|` **0.0049 → 0.0017**.
+  - `ApCa_Def_SIA` (51 pts): total **5,747 → 2,765 (−52%)**, median **91 → 27 (3.4× faster)**, max **350 → 233**, time **176.3 → 88.7 ms (2.0× faster)**, plateau `lgKd` span **0.0561 → 0.0602**, `max|dKd|` **0.1135 → 0.0445 (2.6× tighter)**.
+  - `ApSr_Def_AIA` (61 pts): total **5,580 → 5,942**, median **90 → 83 (−8%)**, span **0.0296 → 0.0341**, `max|dKd|` **0.0279**.
+  - `ApCa_Def_AIA` (51 pts): total **5,839 → 6,660**, max **572 → 368 (−36%)**, span **0.0593 → 0.0675**, `max|dKd|` **0.0748**.
+  - `CASH_Def_AIA` (41 pts): total **2,699 → 2,080 (−23%)**, median **66 → 50**, max **69 → 59**, time **50.0 → 40.2 ms**.
+  - `CASH_Def_SIA` (41 pts): total **480 → 443 (−8%)**, max **68 → 49**, time **12.1 → 11.4 ms**.
+  - **Combined 6 default-tolerance sweeps:** total iterations **21,945 → 19,240 (−2,705, −12.3%)**; fine `0.025` Apatite grids (121 pts each) converged 100% (`ApSr_fine_AIA/SIA` spans `0.0371/0.0388`, `ApCa_fine_AIA/SIA` spans `0.1023/0.1162`, `ApCa_fine_SIA` median `44` iters).
+
 ---
 
 ## References

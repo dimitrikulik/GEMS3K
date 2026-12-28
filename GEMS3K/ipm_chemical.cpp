@@ -614,9 +614,17 @@ double TMultiBase::DC_PrimalChemicalPotentialUpdate(long int j, long int k) {
     double SmoSensT = 1e-5; // to be adjusted
     dF0 = F0 - Fold;
     double sf = SmoothingFactor();
-    if (pm.FitVar[4] >= 0.0 && sf >= 0.999 &&
-        sublat_relax_state.omega_sys < 0.999) {
-      sf = sublat_relax_state.omega_sys;
+    if (phaseIsSublatticeSS(k) && pm.FitVar[4] >= 0.0 && sf >= 0.999 &&
+        k < static_cast<long int>(sublat_relax_state.phases.size()) &&
+        sublat_relax_state.phases[static_cast<size_t>(k)].relaxed_valid) {
+      const auto &ph = sublat_relax_state.phases[static_cast<size_t>(k)];
+      const long int jc = j - ph.jb;
+      if (jc >= 0 && jc < static_cast<long int>(ph.F0_relaxed.size()) &&
+          pm.X[j] > std::min(pm.lowPosNum, pm.DcMinM) &&
+          fabs(dF0) >= SmoSensT) {
+        F0 = ph.F0_relaxed[static_cast<size_t>(jc)];
+      }
+      return F0;
     }
     if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.FitVar[4] >= 0.0 &&
         sf >= 0.999 && aq_relax_state.omega_eff < 0.999) {
