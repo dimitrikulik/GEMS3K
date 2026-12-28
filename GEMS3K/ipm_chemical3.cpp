@@ -45,6 +45,7 @@ void TMultiBase::resetEDLPotentialState() {
 void TMultiBase::resetSACTRelaxState() {
   sact_relax_state.last_it = -999;
   sact_relax_state.sp.clear();
+  sact_relax_state.phases.clear();
   sact_relax_state.max_lag = 0.0;
 }
 
@@ -93,8 +94,12 @@ void TMultiBase::resetAqRelaxState() {
   aq_relax_state.omega = 1.0;
   aq_relax_state.omega_eff = 1.0;
   aq_relax_state.max_lag = 0.0;
-  aq_relax_state.prev_used_lo = 0.0;
-  aq_relax_state.prev_res_lo = 0.0;
+  aq_relax_state.prev_used.clear();
+  aq_relax_state.prev_res.clear();
+  aq_relax_state.prev_active.clear();
+  aq_relax_state.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+  aq_relax_state.r_hist_len = 0;
+  aq_relax_state.r_hist_pos = 0;
   aq_relax_state.has_prev = false;
   aq_relax_state.rev_streak = 0;
   aq_relax_state.mono_streak = 0;
@@ -295,6 +300,7 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
     double df0[3] = {0.0, 0.0, 0.0};
     double dx1[3] = {0.0, 0.0, 0.0};
     double df1[3] = {0.0, 0.0, 0.0};
+    double s_zz = 0.0;
     double num_bb = 0.0;
     double den_bb = 0.0;
     double d_raw2 = 0.0;
@@ -319,6 +325,7 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
           d_raw2 += d_raw * d_raw;
           dx1[p] = ps.prev2_dx;
           df1[p] = ps.prev2_df;
+          s_zz += dx0[p] * dx0[p];
           num_bb += dx0[p] * df0[p];
           den_bb += df0[p] * df0[p];
           dot_rr += r[p] * ps.prev_res;
@@ -327,27 +334,42 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
     }
 
     constexpr double kOmegaMin = 1.0e-3;
-    constexpr double kOmegaMax = 0.5;
     const double bb_min = is_site_bal_edl ? kOmegaMin : 0.005;
+    // Unlock full Newton/secant steps smoothly as residual enters the basin.
+    const double omega_max =
+        (r_norm2 <= 1.0e-4) ? 1.0 : ((r_norm2 <= 1.0e-2) ? 0.75 : 0.5);
+    double r_hist_max = 0.0;
+    for (int hi = 0; hi < surf.r_hist_len; ++hi)
+      r_hist_max = std::max(r_hist_max, surf.r_hist[hi]);
+
     if (!all_init) {
       omega_ist = 0.15;
       surf.step_cap = base_max_step;
       surf.rev_streak = 0;
       surf.mono_streak = 0;
+      surf.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+      surf.r_hist_len = 0;
+      surf.r_hist_pos = 0;
     } else if (all_has_prev && den_bb > 1e-18) {
       if (surf.step_cap <= 0.0)
         surf.step_cap = base_max_step;
-      // Detect sustained bang-bang reversals across a steep potential basin and
-      // shrink the trust-region step cap so steps settle inside the basin.
-      if (dot_rr < 0.0 && r_norm2 > 0.25 * surf.prev_r_norm2) {
+      // Non-monotone GLL trust-region guard: allow BB's natural short spikes
+      // and only shrink step_cap on sustained growth beyond the 5-step window.
+      const bool gll_worse =
+          (surf.r_hist_len > 0 && r_norm2 > 1.05 * r_hist_max);
+      if (dot_rr < 0.0 &&
+          (gll_worse ||
+           (r_norm2 > 0.5 * surf.prev_r_norm2 && surf.rev_streak >= 2))) {
         surf.rev_streak++;
         surf.mono_streak = 0;
         if (surf.rev_streak >= 3) {
           surf.step_cap = std::max(2.0e-4, surf.step_cap * 0.5);
         }
-      } else if (dot_rr >= 0.0) {
+      } else if (dot_rr >= 0.0 ||
+                 (surf.r_hist_len > 0 && r_norm2 <= 0.5 * r_hist_max)) {
         surf.mono_streak++;
-        if (surf.mono_streak >= 4) {
+        if (surf.mono_streak >= 3 ||
+            (surf.r_hist_len > 0 && r_norm2 <= 0.5 * r_hist_max)) {
           surf.rev_streak = 0;
           surf.step_cap = std::min(base_max_step, surf.step_cap * 1.15);
         }
@@ -356,15 +378,23 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
       // raw potentials stay flat (d_raw == 0 => df0 == -dx0 => -num_bb/den_bb == 1).
       const bool is_saturated_plateau =
           (r_norm2 > 1.0e-4 && d_raw2 <= 1.0e-10 * den_bb);
-      if (!is_saturated_plateau && num_bb < 0.0) {
-        const double w_bb = std::clamp(-num_bb / den_bb, bb_min, kOmegaMax);
-        omega_ist =
-            std::clamp(0.5 * omega_ist + 0.5 * w_bb, bb_min, kOmegaMax);
-      } else if (dot_rr < 0.0) {
+      if (!is_saturated_plateau && num_bb < -1.0e-18 && s_zz > 1.0e-18) {
+        const double w_bb2 = -num_bb / den_bb;
+        const double w_bb1 = -s_zz / num_bb;
+        const double tau = (num_bb * num_bb) / (s_zz * den_bb);
+        const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
+        omega_ist = std::clamp(w_abb, bb_min, omega_max);
+      } else if (dot_rr < 0.0 && (surf.r_hist_len == 0 || gll_worse)) {
         omega_ist = std::max(bb_min, omega_ist * 0.5);
-      } else if (!is_saturated_plateau) {
-        omega_ist = std::min(kOmegaMax, omega_ist * 1.15);
+      } else if (!is_saturated_plateau && dot_rr >= 0.0) {
+        omega_ist = std::min(omega_max, omega_ist * 1.25);
       }
+    }
+    if (all_init) {
+      surf.r_hist[surf.r_hist_pos] = r_norm2;
+      surf.r_hist_pos = (surf.r_hist_pos + 1) % 5;
+      if (surf.r_hist_len < 5)
+        surf.r_hist_len++;
     }
     const double step_cap =
         (surf.step_cap > 0.0) ? surf.step_cap : base_max_step;
@@ -405,7 +435,9 @@ void TMultiBase::relaxEDLPotentials(long int ka) {
       if (solved_aa && (std::fabs(gamma0) + std::fabs(gamma1)) <= 20.0) {
         double r_aa[3] = {0.0, 0.0, 0.0};
         double r_aa_norm2 = 0.0;
-        const double beta_aa = std::clamp(omega_ist, 0.05, 0.25);
+        const double beta_max =
+            (r_norm2 <= 1.0e-4) ? 0.85 : ((r_norm2 <= 1.0e-2) ? 0.5 : 0.25);
+        const double beta_aa = std::clamp(omega_ist, 0.05, beta_max);
         double cand_step[3] = {0.0, 0.0, 0.0};
         double max_cand = 0.0;
         for (int p = 0; p < 3; ++p) {
@@ -1129,42 +1161,65 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
       }
       if (k == 0 && pm.PHC[k] == PH_AQUEL && pm.LO >= 0 && pm.LO < je &&
           pm.X[pm.LO] > pm.XwMinM && pm.sMod[k][SGM_MODE] != SM_IDEAL &&
-          pm.FitVar[4] >= 0.0 && SmoothingFactor() >= 0.999) {
+          pm.FitVar[4] >= 0.0 && SmoothingFactor() >= 0.999 &&
+          sublat_relax_state.omega_sys >= 0.999) {
+        if (aq_relax_state.prev_used.size() != static_cast<size_t>(je) ||
+            aq_relax_state.prev_res.size() != static_cast<size_t>(je) ||
+            aq_relax_state.prev_active.size() != static_cast<size_t>(je)) {
+          aq_relax_state.prev_used.assign(static_cast<size_t>(je), 0.0);
+          aq_relax_state.prev_res.assign(static_cast<size_t>(je), 0.0);
+          aq_relax_state.prev_active.assign(static_cast<size_t>(je), 0);
+          aq_relax_state.has_prev = false;
+          aq_relax_state.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+          aq_relax_state.r_hist_len = 0;
+          aq_relax_state.r_hist_pos = 0;
+        }
         const double used_lo = pm.F0[pm.LO];
         const double raw_F0_lo = pm.lnGmM[pm.LO] + pm.lnGam[pm.LO];
         const double res_lo = raw_F0_lo - used_lo;
         double max_raw_dF0 = std::fabs(res_lo);
         double res_dom = res_lo;
-        double used_dom = used_lo;
+        double r_norm2 = 0.0;
+        double s_uu = 0.0, s_ur = 0.0, s_rr = 0.0, dot_rr = 0.0;
+        long int n_common = 0;
         const double active_cut =
             std::max(pm.DcMinM * 100.0, pm.XF[0] * 1.0e-12);
         for (long int jj = jb; jj < je; ++jj) {
-          if (jj == pm.LO || pm.X[jj] > active_cut) {
-            const double signed_df = (pm.lnGmM[jj] + pm.lnGam[jj]) - pm.F0[jj];
-            const double df = std::fabs(signed_df);
-            if (df > max_raw_dF0) {
-              max_raw_dF0 = df;
-              res_dom = signed_df;
-              used_dom = pm.F0[jj];
-            }
+          const bool is_act = (jj == pm.LO || pm.X[jj] > active_cut);
+          if (!is_act)
+            continue;
+          const double used_j = pm.F0[jj];
+          const double raw_j = pm.lnGmM[jj] + pm.lnGam[jj];
+          const double res_j = raw_j - used_j;
+          const double df = std::fabs(res_j);
+          r_norm2 += res_j * res_j;
+          if (df > max_raw_dF0) {
+            max_raw_dF0 = df;
+            res_dom = res_j;
+          }
+          const size_t sj = static_cast<size_t>(jj);
+          if (aq_relax_state.has_prev && aq_relax_state.prev_active[sj]) {
+            const double du = used_j - aq_relax_state.prev_used[sj];
+            const double dr = res_j - aq_relax_state.prev_res[sj];
+            s_uu += du * du;
+            s_ur += du * dr;
+            s_rr += dr * dr;
+            dot_rr += res_j * aq_relax_state.prev_res[sj];
+            n_common++;
           }
         }
-        // If H2O@ is pinned at the lnGam clamp (res_lo ~ 0) while a solute still
-        // oscillates, track the dominant solute residual so adaptive damping works.
+        // Trigger diagnostics still monitor H2O@ or dominant solute when H2O@
+        // is pinned at the lnGam clamp; step sizing uses the full vector ABBmin.
         const bool track_dom =
             (std::fabs(res_lo) < 1.0e-6 && max_raw_dF0 > 1.0e-3);
         const double res_track = track_dom ? res_dom : res_lo;
-        const double used_track = track_dom ? used_dom : used_lo;
-        const bool flipped_sign =
-            aq_relax_state.has_prev &&
-            (aq_relax_state.prev_res_lo * res_track < 0.0);
-        if (flipped_sign && std::fabs(res_track) > 1.0e-5) {
+        const bool flipped_sign = (n_common > 0) && (dot_rr < 0.0);
+        if (flipped_sign && max_raw_dF0 > 1.0e-5) {
           aq_relax_state.rev_streak++;
           aq_relax_state.mono_streak = 0;
-        } else if (std::fabs(res_track) > 1.0e-5) {
+        } else if (max_raw_dF0 > 1.0e-5) {
           aq_relax_state.rev_streak = 0;
-          if (aq_relax_state.has_prev &&
-              (aq_relax_state.prev_res_lo * res_track > 0.0))
+          if (n_common > 0 && dot_rr > 0.0)
             aq_relax_state.mono_streak++;
           else
             aq_relax_state.mono_streak = 0;
@@ -1185,28 +1240,33 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
         const bool recovering =
             (std::fabs(raw_F0_lo) < std::fabs(used_lo) - 1.0) &&
             (std::fabs(used_lo) > 10.0);
+        double r_hist_max = 0.0;
+        for (int hi = 0; hi < aq_relax_state.r_hist_len; ++hi)
+          r_hist_max = std::max(r_hist_max, aq_relax_state.r_hist[hi]);
         if (!aq_relax_state.active &&
             (large_sign_rev || big_shock || small_2cycle)) {
           aq_relax_state.active = true;
           aq_relax_state.omega =
               (small_2cycle && !big_shock && !large_sign_rev) ? 0.5 : 0.2;
         } else if (aq_relax_state.active) {
-          if (aq_relax_state.has_prev) {
-            const double du = used_track - aq_relax_state.prev_used_lo;
-            const double dr = res_track - aq_relax_state.prev_res_lo;
-            if (std::fabs(du) > 1e-10 && du * dr < 0.0) {
-              const double omega_sec = std::clamp(-du / dr, 0.03, 0.75);
-              aq_relax_state.omega = std::clamp(
-                  0.6 * aq_relax_state.omega + 0.4 * omega_sec, 0.03, 0.75);
-            } else if (large_sign_rev ||
-                       (flipped_sign && aq_relax_state.rev_streak >= 2)) {
-              aq_relax_state.omega = std::max(0.03, aq_relax_state.omega * 0.7);
-            } else if (!big_shock && aq_relax_state.mono_streak >= 3) {
-              aq_relax_state.omega =
-                  std::min(0.75, aq_relax_state.omega * 1.15);
-            }
-          } else if (large_sign_rev) {
+          const double aq_omega_max =
+              (!big_shock && max_raw_dF0 < 1.0) ? 1.0 : 0.75;
+          if (n_common > 0 && s_ur < -1.0e-18 && s_rr > 1.0e-18 &&
+              s_uu > 1.0e-18) {
+            const double w_bb2 = -s_ur / s_rr;
+            const double w_bb1 = -s_uu / s_ur;
+            const double tau = (s_ur * s_ur) / (s_uu * s_rr);
+            const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
+            aq_relax_state.omega = std::clamp(w_abb, 0.03, aq_omega_max);
+          } else if ((large_sign_rev ||
+                      (flipped_sign && aq_relax_state.rev_streak >= 2)) &&
+                     (aq_relax_state.r_hist_len == 0 ||
+                      r_norm2 > 1.05 * r_hist_max ||
+                      aq_relax_state.rev_streak >= 3)) {
             aq_relax_state.omega = std::max(0.03, aq_relax_state.omega * 0.7);
+          } else if (!big_shock && aq_relax_state.mono_streak >= 2) {
+            aq_relax_state.omega =
+                std::min(aq_omega_max, aq_relax_state.omega * 1.25);
           }
         }
         double om = aq_relax_state.active ? aq_relax_state.omega : 1.0;
@@ -1214,8 +1274,21 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
         if (big_shock && !recovering && max_step_dF0 > 3.0)
           om = std::min(om, 2.0 / max_step_dF0);
         aq_relax_state.omega_eff = om;
-        aq_relax_state.prev_used_lo = used_track;
-        aq_relax_state.prev_res_lo = res_track;
+        aq_relax_state.r_hist[aq_relax_state.r_hist_pos] = r_norm2;
+        aq_relax_state.r_hist_pos = (aq_relax_state.r_hist_pos + 1) % 5;
+        if (aq_relax_state.r_hist_len < 5)
+          aq_relax_state.r_hist_len++;
+        for (long int jj = jb; jj < je; ++jj) {
+          const size_t sj = static_cast<size_t>(jj);
+          const bool is_act = (jj == pm.LO || pm.X[jj] > active_cut);
+          aq_relax_state.prev_active[sj] = is_act ? 1 : 0;
+          if (is_act) {
+            const double used_j = pm.F0[jj];
+            const double raw_j = pm.lnGmM[jj] + pm.lnGam[jj];
+            aq_relax_state.prev_used[sj] = used_j;
+            aq_relax_state.prev_res[sj] = raw_j - used_j;
+          }
+        }
         aq_relax_state.has_prev = true;
       }
       double lnGamG;

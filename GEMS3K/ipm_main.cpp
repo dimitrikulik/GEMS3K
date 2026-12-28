@@ -836,8 +836,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
   // AbsMbCutoff_stall computed once before the loop —
   // mirrors the convergence check logic for the combined mode
   double AbsMbCutoff_stall = pm.DHBM;
-  // Track previous max residual to detect oscillation
-  double prev_maxResidual = std::numeric_limits<double>::max();
+  // Track previous max normalized residual to detect oscillation
+  double prev_maxRelRes = std::numeric_limits<double>::max();
   long int stalledIter = 0;
   for (IT1 = 0; IT1 < pa_p->DP; IT1++, pm.ITF++) {
     // get size of task
@@ -886,10 +886,52 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       return iRet; // mass balance refinement finished OK
     }
 
+    // Compute tolerance-weighted 1D least-squares step along MU when Tikhonov
+    // regularization is active (since A*MU != C along damped modes).
+    auto computeRegStep = [&](double lm_feas) -> double {
+      if (!std::isfinite(lm_feas) || lm_feas <= 0.0)
+        return 0.0;
+      std::vector<double> amu(static_cast<size_t>(N), 0.0);
+      for (long int jj = 0; jj < pm.L; ++jj) {
+        const double mu = pm.MU[jj];
+        if (mu == 0.0)
+          continue;
+        for (long int idx = arrL[jj]; idx < arrL[jj + 1]; ++idx) {
+          const long int ii = arrAN[idx];
+          if (ii < N)
+            amu[static_cast<size_t>(ii)] += pm.A[jj * pm.N + ii] * mu;
+        }
+      }
+      double num = 0.0, den = 0.0;
+      for (long int ii = 0; ii < N; ++ii) {
+        double tol_i;
+        if (pm.E && ii == pm.N - 1) {
+          tol_i = std::max(pm.DSM, 1.0e-18);
+        } else {
+          tol_i = pa_p->DT ? std::min(AbsMbCutoff_stall, pm.B[ii] * pm.DHBM)
+                           : (pm.B[ii] * pm.DHBM);
+          tol_i = std::max(tol_i, 1.0e-18);
+        }
+        const double ci = pm.C[ii] / tol_i;
+        const double vi = amu[static_cast<size_t>(ii)] / tol_i;
+        num += ci * vi;
+        den += vi * vi;
+      }
+      if (den > 1.0e-300 && num > 0.0) {
+        const double lm_cap =
+            (lm_feas < 1.0) ? lm_feas : std::min(lm_feas, 2.0);
+        const double lm_opt = num / den;
+        if (std::isfinite(lm_opt) && lm_opt > 0.0)
+          return std::min(lm_opt, lm_cap);
+      }
+      return std::min(lm_feas, 1.0);
+    };
+
     WeightMultipliers(true); // creating R matrix
 
     // Assembling and solving the system of linearized equations
     sRet = MakeAndSolveSystemOfLinearEquations(N, true);
+    bool used_reg = false;
 
     if (sRet == 1) {
       // Singular quadratic-weight normal equations: try linear-weight Tikhonov recovery first
@@ -897,10 +939,12 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       for (int li = 0; li < 3; ++li) {
         if (solveMBRWithRegularization(N, true, lambdas[li]) == 0) {
           DikinsCriterion(N, true);
-          const double lm_try = StepSizeEstimate(true);
+          const double lm_feas = StepSizeEstimate(true);
+          const double lm_try = computeRegStep(lm_feas);
           if (lm_try >= 1e-6) {
             sRet = 0;
             LM = lm_try;
+            used_reg = true;
             break;
           }
         }
@@ -926,9 +970,11 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
         for (int li = 0; li < 3; ++li) {
           if (solveMBRWithRegularization(N, true, lambdas[li]) == 0) {
             DikinsCriterion(N, true);
-            const double lm_try = StepSizeEstimate(true);
+            const double lm_feas = StepSizeEstimate(true);
+            const double lm_try = computeRegStep(lm_feas);
             if (lm_try >= 1e-6) {
               LM = lm_try;
+              used_reg = true;
               gems_logger->debug(
                   "MBR({}): recovered step size LM={:.3e} via regularized "
                   "linear-weight solve (lambda={:.1e}) at IT1={}",
@@ -1015,7 +1061,7 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
                       oss.str().c_str());
       break;
     }
-    if (LM > 1.)
+    if (!used_reg && LM > 1.)
       LM = 1.;
     ipm_logger->trace("LM {}", LM);
 
@@ -1024,8 +1070,8 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
     for (J = 0; J < pm.L; J++)
       pm.Y[J] += LM * pm.MU[J];
 
-    // Stall detection: exit early if residuals are no longer improving
-    // for 3 consecutive iterations. Gated behind pa_p->PSTALL (default 1,
+    // Stall detection: exit early if normalized residuals are no longer improving
+    // across consecutive iterations. Gated behind pa_p->PSTALL (default 1,
     // preserving prior behavior) -- with it disabled, a stalled run no
     // longer exits early and instead keeps iterating until pa_p->DP is
     // exhausted, surfacing as a real "Maximum allowed number of MBR
@@ -1035,14 +1081,17 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
       for (J = 0; J < pm.L; J++)
         maxDeltaY = std::max(maxDeltaY, fabs(pm.MU[J]) * LM);
 
-      // Stall detection: compute max residual across all failing active ICs
-      // Start from I — ICs before I already passed the convergence check
-      double cur_maxResidual = 0.0;
+      // Compute max normalized and absolute residual across all failing active
+      // mass-balance ICs (0..Z-1, excluding charge balance pm.E).
+      double cur_maxAbsRes = 0.0;
+      double cur_maxRelRes = 0.0;
       bool any_failing = false;
       bool degenerate_cause = false;
-      for (long int II = I; II < pm.N; II++) {
+      for (long int II = 0; II < Z; II++) {
         bool ic_failing;
-        double ic_tol = pm.B[II] * pm.DHBM;
+        const double ic_tol = pm.B[II] * pm.DHBM;
+        const double ic_tol_eff =
+            !pa_p->DT ? ic_tol : std::min(AbsMbCutoff_stall, ic_tol);
         if (!pa_p->DT)
           ic_failing = fabs(pm.C[II]) > ic_tol;
         else
@@ -1052,42 +1101,38 @@ long int TMultiBase::MassBalanceRefinement(long int WhereCalledFrom) {
           if (pm.B[II] >= pm.DcMinM) {
             // Non-negligible IC is failing — not purely degenerate
             any_failing = true;
-            cur_maxResidual = std::max(cur_maxResidual, fabs(pm.C[II]));
+            cur_maxAbsRes = std::max(cur_maxAbsRes, fabs(pm.C[II]));
+            cur_maxRelRes =
+                std::max(cur_maxRelRes,
+                         fabs(pm.C[II]) / std::max(ic_tol_eff, 1.0e-30));
             degenerate_cause = false; // permanently cleared
           } else if (!any_failing) {
             // Negligible IC failing, no non-negligible failures yet
             degenerate_cause = true;
           }
-
-          // if( pm.B[II] < 1e-15 ) // need to remove hardcoded value
-          //{
-          //   gems_logger->warn("MBR({}): B[{}]={:.3e}", WhereCalledFrom, II,
-          //   pm.B[II]); iRet = 0; // treat as degenerate but not physically
-          //   negligible, to avoid triggering AIA fallback
-          // }
         }
       }
 
       bool stalled = false;
       if (any_failing) {
-        // Stall if residuals are not improving AND steps are tiny
-        // relative to the residual magnitude
-        if (maxDeltaY < cur_maxResidual * pm.DHBM)
+        // Stall if steps are tiny relative to the residual magnitude
+        if (maxDeltaY < cur_maxAbsRes * pm.DHBM)
           stalled = true;
-        // Also stall if residuals are oscillating (not decreasing)
-        if (cur_maxResidual >= prev_maxResidual * 0.999)
+        // Also stall if normalized worst residual is not decreasing
+        if (cur_maxRelRes >= prev_maxRelRes * 0.999)
           stalledIter++;
         else {
           stalledIter = 0; // residuals improving, reset
-          prev_maxResidual = cur_maxResidual;
+          prev_maxRelRes = cur_maxRelRes;
         }
       }
 
       if (stalled || stalledIter >= 10) {
         gems_logger->warn("MBR({}): stall at IT1={} stalledIter={} "
-                          "maxDeltaY={:.3e} curRes={:.3e} prevRes={:.3e}",
+                          "maxDeltaY={:.3e} curRelRes={:.3e} prevRelRes={:.3e} "
+                          "curAbsRes={:.3e}",
                           WhereCalledFrom, IT1, stalledIter, maxDeltaY,
-                          cur_maxResidual, prev_maxResidual);
+                          cur_maxRelRes, prev_maxRelRes, cur_maxAbsRes);
         // Reset iRet if stall is caused only by physically degenerate ICs:
         // - degeneracy is due to negligible bulk amount, not numerical failure
         // - active ICs have converged sufficiently
@@ -2023,18 +2068,49 @@ long int TMultiBase::MakeAndSolveSystemOfLinearEquations(long int N,
   Alloc_A_B(N);
   assembleNormalEquations(pm, arrL, arrAN, base_param(), N, initAppr, AA, BB);
 
+  // Exact symmetric diagonal equilibration D^{-1/2} R D^{-1/2} for MBR
+  // (initAppr == true) to tame squared boundary-distance weight conditioning.
+  std::vector<double> d_eq;
+  Array2D<double> A;
+  Array1D<double> B;
+  if (initAppr) {
+    d_eq.assign(static_cast<size_t>(N), 1.0);
+    for (ii = 0; ii < N; ii++) {
+      const double diag = AA[ii + ii * N];
+      if (diag > 1.0e-300)
+        d_eq[static_cast<size_t>(ii)] = std::sqrt(diag);
+    }
+    A = Array2D<double>(N, N, 0.0);
+    B = Array1D<double>(N, 0.0);
+    for (ii = 0; ii < N; ii++) {
+      const double di = AA[ii + ii * N];
+      if (di <= 1.0e-300)
+        continue;
+      const double inv_di = 1.0 / d_eq[static_cast<size_t>(ii)];
+      B[(int)ii] = BB[ii] * inv_di;
+      for (kk = 0; kk < N; kk++) {
+        if (ii == kk) {
+          A[(int)ii][(int)kk] = 1.0;
+        } else if (AA[kk + kk * N] > 1.0e-300) {
+          A[(int)ii][(int)kk] =
+              AA[ii + kk * N] * (inv_di / d_eq[static_cast<size_t>(kk)]);
+        }
+      }
+    }
+  } else {
 #ifndef PGf90
-  Array2D<double> A(N, N, AA);
-  Array1D<double> B(N, BB);
+    A = Array2D<double>(N, N, AA);
+    B = Array1D<double>(N, BB);
 #else
-  Array2D<double> A(N, N);
-  Array1D<double> B(N);
-  for (kk = 0; kk < N; kk++)
+    A = Array2D<double>(N, N);
+    B = Array1D<double>(N);
+    for (kk = 0; kk < N; kk++)
+      for (ii = 0; ii < N; ii++)
+        A[kk][ii] = (*(AA + (ii) + (kk)*N));
     for (ii = 0; ii < N; ii++)
-      A[kk][ii] = (*(AA + (ii) + (kk)*N));
-  for (ii = 0; ii < N; ii++)
-    B[ii] = BB[ii];
+      B[ii] = BB[ii];
 #endif
+  }
 
 #ifndef NDEBUG
   ipm_logger->debug("MakeAndSolveSystemOfLinearEquations\n {} \n {} \n",
@@ -2119,6 +2195,14 @@ long int TMultiBase::MakeAndSolveSystemOfLinearEquations(long int N,
                       : std::numeric_limits<double>::infinity();
     pm.CondNum = std::max(pm.CondNum, cond);
 #endif
+  }
+
+  if (initAppr) {
+    for (ii = 0; ii < N; ii++) {
+      B[(int)ii] = (AA[ii + ii * N] > 1.0e-300)
+                       ? (B[(int)ii] / d_eq[static_cast<size_t>(ii)])
+                       : 0.0;
+    }
   }
 
   for (ii = 0; ii < N; ii++) {
@@ -2249,7 +2333,7 @@ double TMultiBase::StepSizeEstimate(bool initAppr) {
 
   if (initAppr) {
     if (Z == -1)
-      LM = (!std::isfinite(pm.PCI) || pm.PCI < 0.0) ? 0.0 : pm.PCI;
+      LM = 1.0; // Unblocked Newton feasibility step (avoid stale pm.PCI)
     else
       LM *= .95; // Smoothing of final lambda value
   } else {

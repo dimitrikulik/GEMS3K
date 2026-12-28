@@ -956,6 +956,9 @@ protected:
     double prev_r_norm2 = 0.0;
     int rev_streak = 0;
     int mono_streak = 0;
+    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+    int r_hist_len = 0;
+    int r_hist_pos = 0;
   };
   struct EDLPsiRelaxState {
     long int last_it = -999;
@@ -973,9 +976,15 @@ protected:
     bool init = false;
     bool has_prev = false;
   };
+  struct SactPhaseRelaxState {
+    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+    int r_hist_len = 0;
+    int r_hist_pos = 0;
+  };
   struct SactRelaxState {
     long int last_it = -999;
     std::vector<SactSpeciesRelaxState> sp;
+    std::vector<SactPhaseRelaxState> phases;
     double max_lag = 0.0;
   } sact_relax_state;
 
@@ -986,16 +995,21 @@ protected:
     double omega_sys = 1.0;
   } sublat_relax_state;
 
-  // Adaptive aqueous activity-coefficient under-relaxation state during IPM
-  // (prevents 2-cycle limit oscillations at extreme ionic strength / dry-out when Pa_AG=1, Pa_DGC=0)
+  // Adaptive aqueous activity-coefficient vector ABBmin relaxation state during
+  // IPM (prevents 2-cycle limit oscillations at extreme ionic strength / dry-out
+  // when Pa_AG=1, Pa_DGC=0)
   struct AqRelaxState {
     long int last_it = -999;
     bool active = false;
     double omega = 1.0;
     double omega_eff = 1.0;
     double max_lag = 0.0;
-    double prev_used_lo = 0.0;
-    double prev_res_lo = 0.0;
+    std::vector<double> prev_used;
+    std::vector<double> prev_res;
+    std::vector<unsigned char> prev_active;
+    std::array<double, 5> r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+    int r_hist_len = 0;
+    int r_hist_pos = 0;
     bool has_prev = false;
     long int rev_streak = 0;
     long int mono_streak = 0;

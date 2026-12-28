@@ -2316,14 +2316,18 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
     auto &st = sact_relax_state;
     if (st.sp.size() != static_cast<size_t>(pm.Lads)) {
       st.sp.assign(static_cast<size_t>(pm.Lads), {});
+      st.phases.assign(static_cast<size_t>(pm.FIs), {});
       st.last_it = -999;
       st.max_lag = 0.0;
+    } else if (st.phases.size() != static_cast<size_t>(pm.FIs)) {
+      st.phases.assign(static_cast<size_t>(pm.FIs), {});
     }
     if (st.last_it != pm.IT) {
       st.last_it = pm.IT;
       st.max_lag = 0.0;
     }
-    double num_bb = 0.0, den_bb = 0.0, dot_rr = 0.0, max_gain = 0.0;
+    double s_zz = 0.0, num_bb = 0.0, den_bb = 0.0, dot_rr = 0.0;
+    double r_norm2 = 0.0, max_gain = 0.0;
     bool any_active = false, all_init = true, all_has_prev = true;
     for (long int jj = jb; jj < je; ++jj) {
       const long int jj_a = jj - (pm.Ls - pm.Lads);
@@ -2343,10 +2347,12 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
         all_has_prev = false;
       if (ss.init) {
         const double res = raw_gam[static_cast<size_t>(jj_a)] - ss.used;
+        r_norm2 += res * res;
         st.max_lag = std::max(st.max_lag, std::fabs(res));
         if (ss.has_prev) {
           const double dgam = ss.used - ss.prev_used;
           const double dr = res - ss.prev_res;
+          s_zz += dgam * dgam;
           num_bb += dgam * dr;
           den_bb += dr * dr;
           dot_rr += res * ss.prev_res;
@@ -2354,7 +2360,14 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       }
     }
     if (any_active) {
-      const double w_jac_cap = std::clamp(1.2 / (1.0 + max_gain), 0.004, 0.5);
+      auto &ph = st.phases[static_cast<size_t>(k)];
+      // Unlock full Newton/secant steps smoothly as residual enters the basin.
+      const double cap_hi =
+          (r_norm2 <= 1.0e-2) ? 1.0 : ((r_norm2 <= 0.25) ? 0.75 : 0.5);
+      const double w_jac_cap = std::clamp(1.2 / (1.0 + max_gain), 0.004, cap_hi);
+      double r_hist_max = 0.0;
+      for (int hi = 0; hi < ph.r_hist_len; ++hi)
+        r_hist_max = std::max(r_hist_max, ph.r_hist[hi]);
       double omega_k = 0.1;
       for (long int jj = jb; jj < je; ++jj) {
         const long int jj_a = jj - (pm.Ls - pm.Lads);
@@ -2366,17 +2379,30 @@ long int TMultiBase::SurfaceActivityCoeff(long int jb, long int je, long int,
       }
       if (!all_init) {
         omega_k = w_jac_cap;
+        ph.r_hist = {0.0, 0.0, 0.0, 0.0, 0.0};
+        ph.r_hist_len = 0;
+        ph.r_hist_pos = 0;
       } else if (all_has_prev && den_bb > 1e-22) {
-        if (num_bb < 0.0) {
-          const double w_bb = std::clamp(-num_bb / den_bb, 0.004, w_jac_cap);
-          omega_k = std::min(w_jac_cap, 0.5 * omega_k + 0.5 * w_bb);
-        } else if (dot_rr < 0.0) {
+        if (num_bb < -1.0e-22 && s_zz > 1.0e-22) {
+          const double w_bb2 = -num_bb / den_bb;
+          const double w_bb1 = -s_zz / num_bb;
+          const double tau = (num_bb * num_bb) / (s_zz * den_bb);
+          const double w_abb = (tau < 0.8) ? w_bb2 : w_bb1;
+          omega_k = std::clamp(w_abb, 0.004, w_jac_cap);
+        } else if (dot_rr < 0.0 &&
+                   (ph.r_hist_len == 0 || r_norm2 > 1.05 * r_hist_max)) {
           omega_k = std::max(0.004, std::min(w_jac_cap, omega_k * 0.5));
-        } else {
-          omega_k = std::min(w_jac_cap, omega_k * 1.15);
+        } else if (dot_rr >= 0.0) {
+          omega_k = std::min(w_jac_cap, omega_k * 1.2);
         }
       } else {
         omega_k = std::min(omega_k, w_jac_cap);
+      }
+      if (all_init) {
+        ph.r_hist[ph.r_hist_pos] = r_norm2;
+        ph.r_hist_pos = (ph.r_hist_pos + 1) % 5;
+        if (ph.r_hist_len < 5)
+          ph.r_hist_len++;
       }
       double max_step = 0.0;
       for (long int jj = jb; jj < je; ++jj) {
