@@ -1495,6 +1495,8 @@ TMultiBase::InteriorPointsMethod(long int &status /*, long int rLoop*/) {
         std::to_string(pm.PCI) + ", edl_psi_lag=" +
         std::to_string(edl_psi_state.max_psi_lag) +
         ", edl_pci=" + std::to_string(last_edl_pci);
+    if (sact_relax_state.max_lag > 0.0)
+      e06 += ", sact_lag=" + std::to_string(sact_relax_state.max_lag);
     if (aq_relax_state.max_lag > 0.0)
       e06 += ", aq_lag=" + std::to_string(aq_relax_state.max_lag);
     if (nonideal_relax_state.max_lag > 0.0)

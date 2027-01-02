@@ -580,6 +580,10 @@ void TMultiBase::relaxModeACoupledPhase(
     mp.prev_edl_r2 = 0.0;
     mp.edl_rev_streak = 0;
     mp.edl_mono_streak = 0;
+    mp.step_cap_sact = kSactStepLim;
+    mp.prev_sact_r2 = 0.0;
+    mp.sact_rev_streak = 0;
+    mp.sact_mono_streak = 0;
   }
 
   std::vector<double> raw_vec(n_vec, 0.0);
@@ -741,7 +745,30 @@ void TMultiBase::relaxModeACoupledPhase(
     if (!all_sact_init) {
       mp.omega_sact = w_jac_cap;
       mp.gll_sact.reset();
+      mp.step_cap_sact = kSactStepLim;
+      mp.prev_sact_r2 = 0.0;
+      mp.sact_rev_streak = 0;
+      mp.sact_mono_streak = 0;
     } else if (all_sact_prev && ip_sact.s_rr > 1.0e-22) {
+      if (mp.step_cap_sact <= 0.0)
+        mp.step_cap_sact = kSactStepLim;
+      const bool gll_worse = mp.gll_sact.exceedsWindow(ip_sact.r_norm2, 1.05);
+      if (ip_sact.dot_rr < 0.0) {
+        // Any SACT sign reversal across the stiff saturation barrier shrinks
+        // the trust-region step cap to break period-4 limit cycles.
+        mp.sact_rev_streak++;
+        mp.sact_mono_streak = 0;
+        if (mp.sact_rev_streak >= 2 || gll_worse || max_sact_gain > 500.0)
+          mp.step_cap_sact = std::max(1.0e-4, mp.step_cap_sact * 0.5);
+      } else {
+        mp.sact_mono_streak++;
+        if (mp.sact_mono_streak >= 3 ||
+            (mp.gll_sact.len > 0 &&
+             ip_sact.r_norm2 <= 0.5 * mp.gll_sact.maxVal())) {
+          mp.sact_rev_streak = 0;
+          mp.step_cap_sact = std::min(kSactStepLim, mp.step_cap_sact * 1.15);
+        }
+      }
       gems3k::ABBMinConfig cfg;
       cfg.omega_min = 0.004;
       cfg.omega_max = w_jac_cap;
@@ -754,13 +781,15 @@ void TMultiBase::relaxModeACoupledPhase(
     }
     if (all_sact_init)
       mp.gll_sact.push(ip_sact.r_norm2);
+    mp.prev_sact_r2 = ip_sact.r_norm2;
   }
 
   // Safeguarded coupled AA(m <= 2) on unified RT-scaled vector [FRT*psi, lnGam]
   // with per-block mixing and strict trust-region rejection to block-ABBmin.
   std::vector<double> step_vec(n_vec, 0.0);
   bool used_aa = false;
-  if (any_edl && any_sact && all_init && all_prev && r_coupled2 > 1.0e-18) {
+  if (any_edl && any_sact && all_init && all_prev && r_coupled2 > 1.0e-18 &&
+      mp.sact_rev_streak == 0 && max_sact_gain <= 500.0) {
     double g00 = 0.0, g01 = 0.0, g11 = 0.0, b0 = 0.0, b1 = 0.0;
     for (size_t idx = 0; idx < n_vec; ++idx) {
       if (!act_vec[idx])
@@ -794,10 +823,12 @@ void TMultiBase::relaxModeACoupledPhase(
     }
     if (solved_aa && (std::fabs(gamma0) + std::fabs(gamma1)) <= 10.0) {
       const double beta_edl = std::clamp(mp.omega_edl, 0.05, 0.85);
-      const double beta_sact = std::clamp(mp.omega_sact, 0.01, w_jac_cap);
+      const double beta_sact =
+          std::clamp(mp.omega_sact, std::min(0.01, w_jac_cap), w_jac_cap);
       double r_aa_norm2 = 0.0;
       double max_edl_cand_v = 0.0;
       double max_sact_cand = 0.0;
+      double dot_sact_cand_res = 0.0;
       std::vector<double> cand(n_vec, 0.0);
       for (size_t idx = 0; idx < n_vec; ++idx) {
         if (!act_vec[idx])
@@ -814,10 +845,16 @@ void TMultiBase::relaxModeACoupledPhase(
         } else {
           cand[idx] = x_shift + beta_sact * r_aa;
           max_sact_cand = std::max(max_sact_cand, std::fabs(cand[idx]));
+          dot_sact_cand_res += cand[idx] * res_vec[idx];
         }
       }
+      const double aa_sact_cap =
+          std::min(mp.step_cap_sact > 0.0 ? mp.step_cap_sact : kSactStepLim,
+                   1.0);
       if (std::isfinite(r_aa_norm2) && r_aa_norm2 <= 1.02 * r_coupled2 &&
-          max_edl_cand_v <= 2.0 * mp.step_cap_edl && max_sact_cand <= 1.0) {
+          max_edl_cand_v <= 2.0 * mp.step_cap_edl &&
+          max_sact_cand <= aa_sact_cap &&
+          dot_sact_cand_res >= 0.0) {
         step_vec.swap(cand);
         used_aa = true;
       }
@@ -835,7 +872,9 @@ void TMultiBase::relaxModeACoupledPhase(
       max_sact_step = std::max(max_sact_step, std::fabs(mp.omega_sact * res));
     }
   }
-  const double sact_lim = (!all_sact_init) ? 3.5 : kSactStepLim;
+  const double sact_cap =
+      (mp.step_cap_sact > 0.0) ? mp.step_cap_sact : kSactStepLim;
+  const double sact_lim = (!all_sact_init) ? 3.5 : sact_cap;
   const double sact_scale =
       (max_sact_step > sact_lim) ? (sact_lim / max_sact_step) : 1.0;
 

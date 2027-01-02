@@ -997,6 +997,10 @@ protected:
     double prev_edl_r2 = 0.0;
     int edl_rev_streak = 0;
     int edl_mono_streak = 0;
+    double step_cap_sact = 0.5;
+    double prev_sact_r2 = 0.0;
+    int sact_rev_streak = 0;
+    int sact_mono_streak = 0;
     std::vector<double> prev2_dz;
     std::vector<double> prev2_dr;
     std::vector<unsigned char> prev2_active;

@@ -846,6 +846,37 @@ void TActivity::StabilityIndexes(void) {
     StabIndex = 0.;
     fRestore = false;
 
+    const bool is_mode_a_sorp =
+        (act.PHC[k] == PH_SORPTION || act.PHC[k] == PH_POLYEL);
+    long int ka_sorp = -1;
+    double lnXfa_k = 0.0;
+    double Mk_carr = 0.0;
+    double FactSur_carr = 0.0;
+    if (is_mode_a_sorp && act.FIa > 0 && act.Lads > 0) {
+      ka_sorp = k - (act.FIs - act.FIa);
+      if (k < act.FIs && act.YFA[k] > act.DSM && YFk > act.DSM) {
+        lnXfa_k = log(act.YFA[k] / YFk);
+      }
+      if (k < act.FIs && act.XFA[k] > 1e-12 && act.FWGTS && act.FWGTS[k] > 0.0) {
+        Mk_carr = act.FWGTS[k] / act.XFA[k];
+      } else {
+        double sum_mm = 0.0;
+        long int n_carr = 0;
+        for (long int jj = jb; jj < jb + L1k; ++jj) {
+          if (act.DCC[jj] == DC_SUR_CARRIER || act.DCC[jj] == DC_PEL_CARRIER ||
+              act.DCC[jj] == DC_SUR_MINAL) {
+            sum_mm += act.MM[jj];
+            ++n_carr;
+          }
+        }
+        if (n_carr > 0)
+          Mk_carr = sum_mm / static_cast<double>(n_carr);
+      }
+      if (Mk_carr > 0.0 && act.Aalp && act.Aalp[k] > 0.0) {
+        FactSur_carr = Mk_carr * act.Aalp[k] * act.DNS * 1.66054e-6;
+      }
+    }
+
     // When aqueous phase is dry/eliminated (YFA[0] < XwMinM) and charge balance is
     // active, u[Zz] is an arbitrary gauge when NR = N - 1. Find the unique
     // electroneutral gauge shift delta_uZ in log-space before clamping.
@@ -1038,27 +1069,45 @@ void TActivity::StabilityIndexes(void) {
         ln_ax_dual -= lnFugPur;
         break;
       case DC_SUR_GROUP:
-        ln_ax_dual -=
-            lnFmol; // maybe more correction is needed for surface species
-        break;
       case DC_IESC_A:
       case DC_IEWC_B:
       case DC_SUR_COMPLEX:
       case DC_SUR_IPAIR:
       case DC_SUR_SPECIES:
-        if (act.PHC[k] != PH_ADSSBEIL)
-          ln_ax_dual -= lnFmol;
-        else {
+        if (act.PHC[k] == PH_ADSSBEIL) {
           ln_ax_dual -= lnFugPur;
           if (fabs(act.F0[j]) < 80.0)
             gamma_primal = exp(act.F0[j]);
+        } else if (is_mode_a_sorp) {
+          double f_area_st = 1.0;
+          if (ka_sorp >= 0 && ka_sorp < act.FIa && act.MASDT && act.SATX &&
+              j < act.Ls && j >= act.Ls - act.Lads) {
+            const long int ja = j - (act.Ls - act.Lads);
+            const long int ist = act.SATX[ja][SURSP_ALLOC_SURFTYPE];
+            if (ist >= 0 && ist < MNST)
+              f_area_st = act.MASDT[ka_sorp][ist][MSDT_FSUTSA];
+          }
+          const double FactSur_j = FactSur_carr * f_area_st;
+          ln_ax_dual -= lnFugPur;
+          if (act.lnGmM)
+            ln_ax_dual -= act.lnGmM[j];
+          if (YFk > act.DSM && act.CTerms && j < act.Ls)
+            ln_ax_dual -= act.CTerms[j];
+          ln_ax_dual += FactSur_j / (1.0 + FactSur_j); // inverse of Eq (5.8)
+          ln_ax_dual += lnXfa_k;                       // x_j/YFA[k] -> x_j/YF[k]
+        } else {
+          ln_ax_dual -= lnFmol;
         }
         break;
       case DC_PEL_CARRIER:
       case DC_SUR_MINAL:
       case DC_SUR_CARRIER: // sorbent
         ln_ax_dual -= lnFugPur;
-        //                gamma_primal = exp( act.F0[j] );
+        if (is_mode_a_sorp) {
+          if (act.lnGmM)
+            ln_ax_dual -= act.lnGmM[j];
+          ln_ax_dual -= (FactSur_carr - FactSur_carr / (1.0 + FactSur_carr)); // inverse of Eq (5.9)
+        }
         break;
       default:
         break; // error in DC class code
