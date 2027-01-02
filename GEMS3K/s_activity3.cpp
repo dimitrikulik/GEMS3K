@@ -224,6 +224,15 @@ long int TActivity::CalculateActivityCoefficients(long int LinkMode) {
 
     FitVar[3] = 1.0; // resetting the IPM smoothing factor
 
+    for (j = 0; j < act.Ls; j++) {
+      if (act.lnSACT)
+        act.lnSACT[j] = 0.0;
+      if (act.lnGammF)
+        act.lnGammF[j] = 0.0;
+      if (act.CTerms)
+        act.CTerms[j] = 0.0;
+    }
+
     for (k = 0; k < act.FIs; k++) { // loop on solution phases
       jb = je;
       je += act.L1[k];
@@ -335,6 +344,14 @@ long int TActivity::CalculateActivityCoefficients(long int LinkMode) {
     for (j = 0; j < act.L; j++) {
       act.lnGam[j] = 0.;
       act.Gamma[j] = 1.;
+    }
+    for (j = 0; j < act.Ls; j++) {
+      if (act.lnSACT)
+        act.lnSACT[j] = 0.0;
+      if (act.lnGammF)
+        act.lnGammF[j] = 0.0;
+      if (act.CTerms)
+        act.CTerms[j] = 0.0;
     }
     if (act.E && act.LO) // checking electrostatics
     {

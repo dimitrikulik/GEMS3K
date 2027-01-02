@@ -1447,6 +1447,15 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
     pm.FitVar[3] = 1.0; // resetting the IPM smoothing factor
     resetAqRelaxState();
 
+    for (j = 0; j < pm.Ls; j++) {
+      if (pm.lnSACT)
+        pm.lnSACT[j] = 0.0;
+      if (pm.lnGammF)
+        pm.lnGammF[j] = 0.0;
+      if (pm.CTerms)
+        pm.CTerms[j] = 0.0;
+    }
+
     for (k = 0; k < pm.FIs; k++) { // loop on solution phases
       jb = je;
       je += pm.L1[k];
@@ -1586,6 +1595,14 @@ long int TMultiBase::CalculateActivityCoefficients(long int LinkMode) {
     for (j = 0; j < pm.L; j++) {
       pm.lnGam[j] = 0.;
       pm.Gamma[j] = 1.;
+    }
+    for (j = 0; j < pm.Ls; j++) {
+      if (pm.lnSACT)
+        pm.lnSACT[j] = 0.0;
+      if (pm.lnGammF)
+        pm.lnGammF[j] = 0.0;
+      if (pm.CTerms)
+        pm.CTerms[j] = 0.0;
     }
     if (pm.E && pm.LO) // checking electrostatics
     {
